@@ -37,6 +37,9 @@
 3. **Автовыбор SUSFS**:
    - Для каждой сборки автоматически резолвится последний коммит ветки `gki-android15-6.6` из `gitlab.com/simonpunk/susfs4ksu` (с fallback с archive на `git fetch` при GitLab 403), реальная версия читается из `include/linux/susfs.h`.
    - Скрипт [`scripts/patch_kallsyms.py`](scripts/patch_kallsyms.py) условно исправляет `scripts/kallsyms.c` (`HIDE_KSU_SUSFS_SYMBOLS`), объявляя `p` только если переменная ещё не объявлена в функции.
+4. **Built-in NoMount (`enable_nomount`, по умолчанию `true`)** — [`maxsteeel/nomount`](https://github.com/maxsteeel/nomount):
+   - Встроенная VFS-подсистема перенаправления путей в RAM (`CONFIG_NOMOUNT=y`, `CONFIG_KEYS=y`) без overlayfs/bind-mount и без загрязнения `/proc/mounts` (совместима с SUSFS `v2.4.0`, FinaSU и KSUN).
+   - Используется последний стабильный релиз-тег `v*` (или произвольный `nomount_ref` в action). Для управления модулями в userspace установите companion-метамодуль `NoMount` из [релизов `maxsteeel/nomount`](https://github.com/maxsteeel/nomount/releases), соответствующий версии в ядре.
 
 ---
 

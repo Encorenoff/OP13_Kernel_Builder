@@ -83,6 +83,16 @@ inputs:
     required: false
     type: boolean
     default: false
+  enable_nomount:
+    description: 'Enable built-in NoMount VFS path redirection (maxsteeel/nomount, CONFIG_NOMOUNT=y)'
+    required: false
+    type: boolean
+    default: true
+  nomount_ref:
+    description: 'Optional NoMount git tag, branch, or commit SHA (empty = latest v* release tag)'
+    required: false
+    type: string
+    default: ''
   optimize_level:
     description: 'Compiler optimization level (O2 or O3)'
     required: false
@@ -961,6 +971,84 @@ runs:
         echo "✅ Built-in SUSFS patches applied ($susfs_version)"
         echo "::endgroup::"
 
+    - name: Add NoMount (Built-in VFS Path Redirection)
+      if: ${{ inputs.enable_nomount == true || inputs.enable_nomount == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Add NoMount (Built-in VFS Path Redirection)"
+        NOMOUNT_DIR="$KERNEL_PLATFORM_FOLDER/NoMount"
+        NOMOUNT_REF="${{ inputs.nomount_ref }}"
+        rm -rf "$NOMOUNT_DIR"
+        cloned=false
+        for attempt in 1 2 3; do
+          if git clone --quiet "https://github.com/maxsteeel/nomount.git" "$NOMOUNT_DIR"; then
+            cloned=true
+            break
+          fi
+          rm -rf "$NOMOUNT_DIR" 2>/dev/null || true
+          sleep $((attempt * 4))
+        done
+        [ "$cloned" = true ] || { echo "::error::Failed to clone maxsteeel/nomount"; exit 1; }
+
+        cd "$NOMOUNT_DIR"
+        if [ -n "$NOMOUNT_REF" ]; then
+          if ! git checkout -q -f "$NOMOUNT_REF"; then
+            echo "::error::Cannot check out NoMount ref '$NOMOUNT_REF'"
+            exit 1
+          fi
+          NOMOUNT_VER="$NOMOUNT_REF"
+        else
+          latest_tag=$(git tag --list 'v*' --sort=-v:refname | head -n 1 || true)
+          if [ -n "$latest_tag" ]; then
+            git checkout -q -f "$latest_tag"
+            NOMOUNT_VER="$latest_tag"
+          else
+            git checkout -q -f master
+            NOMOUNT_VER=$(git rev-parse --short HEAD)
+          fi
+        fi
+        NOMOUNT_COMMIT_SHA=$(git rev-parse HEAD)
+
+        [ -f "$NOMOUNT_DIR/kernel/src/nomount.c" ] && [ -f "$NOMOUNT_DIR/kernel/src/Kconfig" ] || {
+          echo "::error::NoMount kernel/src files missing in $NOMOUNT_DIR"; exit 1;
+        }
+
+        FS_DIR="$COMMON_KERNEL_FOLDER/fs"
+        ln -sfn "$(realpath --relative-to="$FS_DIR" "$NOMOUNT_DIR/kernel/src")" "$FS_DIR/nomount"
+
+        if ! grep -q "nomount/" "$FS_DIR/Makefile"; then
+          printf '\nobj-$(CONFIG_NOMOUNT) += nomount/\n' >> "$FS_DIR/Makefile"
+        fi
+
+        if ! grep -q 'source "fs/nomount/Kconfig"' "$FS_DIR/Kconfig"; then
+          python3 - "$FS_DIR/Kconfig" <<'PYEOF'
+        import sys
+        f = sys.argv[1]
+        t = open(f, encoding="utf-8").read()
+        i = t.rfind("endmenu")
+        if i < 0:
+            sys.exit("no endmenu in " + f)
+        t = t[:i] + 'source "fs/nomount/Kconfig"\n' + t[i:]
+        open(f, "w", encoding="utf-8", newline="\n").write(t)
+        PYEOF
+        fi
+        grep -q 'source "fs/nomount/Kconfig"' "$FS_DIR/Kconfig" || {
+          echo "::error::Failed to insert fs/nomount/Kconfig into fs/Kconfig"; exit 1;
+        }
+
+        printf '%s\n' \
+          'CONFIG_NOMOUNT=y' \
+          'CONFIG_KEYS=y' \
+          >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+
+        {
+          echo "NOMOUNT_VER=$NOMOUNT_VER"
+          echo "NOMOUNT_COMMIT_SHA=$NOMOUNT_COMMIT_SHA"
+        } >> "$GITHUB_ENV"
+        echo "✅ NoMount integrated (ref: $NOMOUNT_VER, commit: ${NOMOUNT_COMMIT_SHA:0:8})"
+        echo "::endgroup::"
+
     - name: Add Baseband Guard (BBG)
       if: ${{ env.OP_BBG == 'true' }}
       shell: bash
@@ -1552,6 +1640,7 @@ runs:
           [ "$OP_IP_SET" = "true" ] && AUDIT_ARGS+=(--ip-set)
         fi
         [ "${{ inputs.enable_kpm }}" = "true" ] && AUDIT_ARGS+=(--kpm)
+        [ "${{ inputs.enable_nomount }}" = "true" ] && AUDIT_ARGS+=(--nomount)
         python3 "${GITHUB_WORKSPACE}/action-source/scripts/audit_defconfig.py" "${AUDIT_ARGS[@]}"
 
         KCFLAGS="$KCFLAGS -Wno-error -pipe ${KCFLAGS_EXTRA}"
@@ -1651,6 +1740,7 @@ runs:
           echo "| **Kernel** | \`${{ env.KERNEL_FULL_VER }}\` |"
           echo "| **Root** | \`${{ inputs.ksu_type }}\` (\`${KSUVER:-unknown}\`) |"
           echo "| **SUSFS** | \`${SUSVER:-unknown}\` (Built-in) |"
+          echo "| **NoMount** | \`${NOMOUNT_VER:-disabled}\` (Built-in) |"
           echo "| **ZIP** | \`${{ steps.create_zip.outputs.zip_name }}\` |"
           echo "| **ZIP SHA256** | \`${{ steps.create_zip.outputs.zip_sha256 }}\` |"
           echo "| **Warnings** | \`${{ steps.collect_stats.outputs.warnings_count }}\` |"

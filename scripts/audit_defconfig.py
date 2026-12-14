@@ -96,6 +96,9 @@ def audit(cfg: dict[str, str], args: argparse.Namespace) -> tuple[list[str], lis
         require_val("CONFIG_IP6_NF_NAT", "y", hard=False)
     if args.kpm:
         require_val("CONFIG_KPM", "y", hard=False)
+    if args.nomount:
+        require_val("CONFIG_NOMOUNT", "y", hard=True, note="built-in NoMount required when enabled")
+        require_val("CONFIG_KEYS", "y", hard=True, note="KEYS subsystem required by NoMount")
 
     return errors, warnings
 
@@ -113,6 +116,7 @@ def main() -> int:
     parser.add_argument("--wireguard", action="store_true")
     parser.add_argument("--ip-set", action="store_true")
     parser.add_argument("--kpm", action="store_true")
+    parser.add_argument("--nomount", action="store_true")
     args = parser.parse_args()
 
     if not args.config.is_file():

@@ -91,6 +91,11 @@ on:
         required: true
         type: boolean
         default: false
+      enable_nomount:
+        description: 'Enable built-in NoMount VFS path redirection (CONFIG_NOMOUNT=y)'
+        required: true
+        type: boolean
+        default: true
       optimize_level:
         description: 'Compiler optimization level'
         required: true
@@ -418,6 +423,7 @@ jobs:
           enable_vendor_hook_fix: ${{ inputs.enable_vendor_hook_fix }}
           enable_kpm: ${{ inputs.enable_kpm }}
           enable_susfs_log: ${{ inputs.enable_susfs_log }}
+          enable_nomount: ${{ inputs.enable_nomount }}
           optimize_level: ${{ inputs.optimize_level }}
           mlgo: ${{ inputs.mlgo }}
           build_timestamp: ${{ inputs.build_timestamp }}
@@ -480,6 +486,7 @@ jobs:
           enable_vendor_hook_fix: ${{ inputs.enable_vendor_hook_fix }}
           enable_kpm: ${{ inputs.enable_kpm }}
           enable_susfs_log: ${{ inputs.enable_susfs_log }}
+          enable_nomount: ${{ inputs.enable_nomount }}
           optimize_level: ${{ inputs.optimize_level }}
           mlgo: ${{ inputs.mlgo }}
           build_timestamp: ${{ inputs.build_timestamp }}
@@ -607,6 +614,7 @@ jobs:
             echo "### Root & Stealth (Built-in, Zero LKM)"
             echo "- **Root:** ${{ needs.set-op-model.outputs.ksu_label }} (\`${{ needs.set-op-model.outputs.ksu_resolved_ref }}\`, \`${{ needs.set-op-model.outputs.ksu_resolved_hash }}\`)"
             echo "- **SUSFS:** \`${{ needs.set-op-model.outputs.susfs_base_version }}\` (\`gki-android15-6.6\` -> \`${{ needs.set-op-model.outputs.susfs_hash_android15_6_6 }}\`)"
+            echo "- **NoMount (Built-in VFS):** \`${{ inputs.enable_nomount }}\` (companion metamodule: https://github.com/maxsteeel/nomount/releases)"
             echo ""
             echo "### Enabled Optimization Profile"
             echo "- **Gaming & Perf:** \`${{ inputs.enable_gaming_opt }}\` (HMBird/FengChi, NTSync, CPU/Mem/F2FS micro-opts, ADIOS/Re:Kernel auto-detect)"
