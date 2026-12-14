@@ -166,6 +166,23 @@ runs:
         path: action-source
         fetch-depth: 1
 
+    - name: Disk Cleanup
+      uses: ./action-source/.github/actions/disk-cleanup
+
+    - name: Install Build Dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Install build dependencies"
+        sudo apt-get -o Acquire::Retries=5 update -qq
+        sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+          git curl ca-certificates build-essential clang lld flex bison \
+          libelf-dev libssl-dev libncurses-dev zlib1g-dev liblz4-tool \
+          libxml2-utils rsync unzip zip dwarves file python3 ccache jq bc dos2unix kmod libdw-dev elfutils pigz aria2 cpio
+        sudo apt-get clean
+        echo "✅ Build dependencies installed"
+        echo "::endgroup::"
+
     - name: Parse op_config_json
       shell: bash
       run: |
@@ -433,6 +450,34 @@ runs:
         } >> "$GITHUB_ENV"
         echo "$CLANG_BIN" >> "$GITHUB_PATH"
         echo "✅ Detected Clang: $CLANG_VERSION ($short)"
+        echo "::endgroup::"
+
+    - name: Configure ccache environment
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Configure ccache environment"
+        CACHE_DIR="${CCACHE_DIR:-${GITHUB_WORKSPACE}/.ccache}"
+        LD_DIR="${LDCACHE_DIR:-${GITHUB_WORKSPACE}/.ld_cache}"
+        LOG_FILE="${CCACHE_LOGFILE:-${GITHUB_WORKSPACE}/ccache.log}"
+        mkdir -p "$CACHE_DIR" "$LD_DIR"
+        {
+          echo "CCACHE_DIR=$CACHE_DIR"
+          echo "LDCACHE_DIR=$LD_DIR"
+          echo "CCACHE_LOGFILE=$LOG_FILE"
+          echo "CCACHE_MAXSIZE=12G"
+          echo "CCACHE_COMPILERCHECK=content"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}"
+          echo "CCACHE_NOHASHDIR=true"
+          echo "CCACHE_IGNOREOPTIONS=--sysroot*"
+          echo "CCACHE_COMPRESSION=true"
+          echo "CCACHE_COMPRESSION_LEVEL=3"
+          echo "CCACHE_DIRECT=true"
+          echo "CCACHE_FILE_CLONE=true"
+          echo "CCACHE_INODE_CACHE=true"
+          echo "CCACHE_SLOPPINESS=file_macro,time_macros,include_file_mtime,include_file_ctime,pch_defines,system_headers,locale"
+        } >> "$GITHUB_ENV"
+        echo "✅ ccache configured ($CACHE_DIR, max 12G)"
         echo "::endgroup::"
 
     - name: Restore ccache cache
