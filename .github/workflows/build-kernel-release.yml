@@ -1,0 +1,643 @@
+name: Build and Release OP13/13T/13s Kernels
+
+permissions:
+  contents: write
+  actions: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      op_model:
+        description: 'Select OnePlus 13 / 13T / 13s device(s) to build'
+        required: true
+        type: choice
+        options:
+          - All
+          - OP13
+          - OP13-CPH
+          - OP13-PJZ
+          - OP13T
+          - OP13S
+        default: All
+      android_version_filter:
+        description: 'Select Android / OxygenOS version filter'
+        required: true
+        type: choice
+        options:
+          - All
+          - A15
+          - A16
+        default: All
+      ksu_variant:
+        description: 'Built-in Root solution (with Built-in Auto-SUSFS, zero LKM)'
+        required: true
+        type: choice
+        options:
+          - FinaSU
+          - KernelSU Next
+        default: FinaSU
+      ksu_options:
+        description: 'Optional JSON override of ksu_variant, e.g. [{"type":"finasu","hash":"latest"}] or [{"type":"ksun","hash":"dev"}]'
+        required: false
+        type: string
+        default: ''
+      enable_gaming_opt:
+        description: 'Gaming & Performance (HMBird/FengChi, NTSync, CPU/Mem/F2FS micro-opts, ADIOS/Re:Kernel)'
+        required: true
+        type: boolean
+        default: true
+      enable_battery_opt:
+        description: 'Battery & Thermal (Wakelock cap, s2idle/PCIe/min-freq/logspam, MGLRU, SDP 900mA)'
+        required: true
+        type: boolean
+        default: true
+      enable_network_opt:
+        description: 'Network & Firewall (BBRv3, CAKE/FQ_CODEL/PIE, sk_mem, TTL/HL, IPSet+XT_SET, IPv6 NAT)'
+        required: true
+        type: boolean
+        default: true
+      bbr3_as_default:
+        description: 'Set BBRv3 as default TCP congestion control'
+        required: true
+        type: boolean
+        default: true
+      enable_wireguard:
+        description: 'Enable in-kernel WireGuard (CONFIG_WIREGUARD=y)'
+        required: true
+        type: boolean
+        default: true
+      enable_zram_lz4_zstd:
+        description: 'SM8750 ZRAM LZ4-ARMv8 + ZSTD patches (keeps ZRAM=m & ZSMALLOC=m for recovery safety)'
+        required: true
+        type: boolean
+        default: true
+      enable_cve_fixes:
+        description: 'Apply dry-run guarded CVE fixes (CVE-2026-43499 rtmutex 6.6)'
+        required: true
+        type: boolean
+        default: true
+      enable_vendor_hook_fix:
+        description: 'Restore missing stock vendor hook android_vh_mm_get_zone_mark'
+        required: true
+        type: boolean
+        default: true
+      enable_kpm:
+        description: 'Enable CONFIG_KPM=y (experimental)'
+        required: true
+        type: boolean
+        default: false
+      enable_susfs_log:
+        description: 'Enable SUSFS kernel debug log (off by default to save battery)'
+        required: true
+        type: boolean
+        default: false
+      optimize_level:
+        description: 'Compiler optimization level'
+        required: true
+        type: choice
+        options: [O2, O3]
+        default: O2
+      mlgo:
+        description: 'Enable MLGO (Machine Learning Guided Optimization)'
+        required: false
+        type: boolean
+        default: true
+      custom_uname:
+        description: 'Custom kernel uname suffix (leave empty for OP13-OPT)'
+        required: false
+        type: string
+        default: 'OP13-OPT'
+      build_timestamp:
+        description: 'Custom kernel build timestamp shown in uname -a (empty = current UTC time)'
+        required: false
+        type: string
+        default: ''
+      workflow_mode:
+        description: 'Workflow Execution Mode'
+        required: true
+        type: choice
+        options:
+          - Build & Release
+          - Matrix Check Only
+        default: Build & Release
+      sync_toolchains:
+        description: 'Run toolchain mirror before building (required on first run)'
+        required: false
+        type: boolean
+        default: false
+      clean_build:
+        description: 'Force clean build without ccache'
+        required: false
+        type: boolean
+        default: false
+      debug:
+        description: 'Dump debug artifacts (vmlinux, final.config, modules, logs)'
+        required: false
+        type: boolean
+        default: false
+      make_release:
+        description: 'Create GitHub Release with all built ZIPs and manager APK'
+        required: false
+        type: boolean
+        default: true
+      custom_release_tag:
+        description: 'Custom release tag (leave empty to auto-generate)'
+        required: false
+        type: string
+        default: ''
+
+jobs:
+  set-op-model:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      matrix_A16: ${{ steps.set-matrix.outputs.matrix_A16 }}
+      matrix_A15: ${{ steps.set-matrix.outputs.matrix_A15 }}
+      device_count: ${{ steps.set-matrix.outputs.count }}
+      susfs_hash_android15_6_6: ${{ steps.set-matrix.outputs.susfs_hash_android15_6_6 }}
+      ksu_options_normalized: ${{ steps.set-matrix.outputs.ksu_options_normalized }}
+      ksu_resolved_ref: ${{ steps.set-matrix.outputs.ksu_resolved_ref }}
+      ksu_resolved_hash: ${{ steps.set-matrix.outputs.ksu_resolved_hash }}
+      ksu_label: ${{ steps.set-matrix.outputs.ksu_label }}
+      susfs_base_version: ${{ steps.set-matrix.outputs.susfs_base_version }}
+    steps:
+      - name: Checkout Code (configs)
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            configs
+          sparse-checkout-cone-mode: false
+
+      - name: Generate Build Matrix & Resolve Auto-SUSFS / Root
+        id: set-matrix
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KSU_VARIANT_INPUT: ${{ inputs.ksu_variant }}
+          KSU_OPTIONS_INPUT: ${{ inputs.ksu_options }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::group::Matrix generation"
+
+          input="${{ inputs.op_model }}"
+          ksu_options_raw="$KSU_OPTIONS_INPUT"
+          if [ -z "$(echo "$ksu_options_raw" | tr -d '[:space:]')" ] || [ "${ksu_options_raw,,}" = "auto" ] || [ "${ksu_options_raw,,}" = "latest" ]; then
+            if [ "${KSU_VARIANT_INPUT:-FinaSU}" = "KernelSU Next" ]; then
+              ksu_options_raw='[{"type":"ksun","hash":"dev"}]'
+            else
+              ksu_options_raw='[{"type":"finasu","hash":"latest"}]'
+            fi
+          fi
+
+          if ! ksu_options_normalized=$(echo "$ksu_options_raw" | jq -c 'map(if .type then (.type |= ascii_upcase) | (if (.type == "FINASU" or .type == "KSUN") then . else error("Unsupported type \(.type): only built-in FINASU or KSUN allowed") end) | (if (.hash == null or .hash == "" or .hash == "builtin" or (.type == "KSUN" and .hash == "latest")) then .hash = (if .type == "FINASU" then "latest" else "dev" end) else . end) else error("No type found") end)' 2>&1); then
+            echo "::error::ksu_options validation failed: $ksu_options_normalized"
+            exit 1
+          fi
+          echo "ksu_options_normalized=$ksu_options_normalized" >> "$GITHUB_OUTPUT"
+
+          echo "[" > matrix.json
+          mapfile -t all_json_files < <(find configs/ -name "*.json" | sort)
+          for i in "${!all_json_files[@]}"; do
+            jq -r '.' "${all_json_files[$i]}" >> matrix.json
+            [ $((i+1)) -lt ${#all_json_files[@]} ] && echo "," >> matrix.json
+          done
+          echo "]" >> matrix.json
+
+          jq_filter="."
+          if [ "$input" != "All" ]; then
+            jq_filter="map(select(.model == \"$input\" or (.model | startswith(\"$input-\"))))"
+          fi
+
+          android_jq_filter=""
+          case "${{ inputs.android_version_filter }}" in
+            All) ;;
+            A15) android_jq_filter=" | map(select(.os_version == \"A15\"))" ;;
+            A16) android_jq_filter=" | map(select(.os_version == \"A16\"))" ;;
+          esac
+
+          filtered=$(jq -c "${jq_filter}${android_jq_filter}" matrix.json)
+          count=$(jq 'length' <<<"$filtered")
+          if [ "$count" -eq 0 ]; then
+            echo "::error::No config files matched op_model='$input', android_version_filter='${{ inputs.android_version_filter }}'"
+            exit 1
+          fi
+
+          echo "$filtered" | jq '.' > matrix.json
+          merged_matrix=$(jq -n --slurpfile devices matrix.json --argjson ksu_list "$ksu_options_normalized" \
+            '[ $devices[0][] as $dev | $ksu_list[] as $ksu | ($dev + {ksu_type: $ksu.type, ksu_hash: $ksu.hash, susfs: true}) ]')
+
+          ksu_type=$(echo "$ksu_options_normalized" | jq -r '.[0].type')
+          ksu_ref=$(echo "$ksu_options_normalized" | jq -r '.[0].hash')
+          if [ "$ksu_type" = "KSUN" ]; then
+            KSU_REPO_OWNER="KernelSU-Next"
+            KSU_REPO_NAME="KernelSU-Next"
+            ksu_label="KernelSU Next"
+          else
+            KSU_REPO_OWNER="LyraVoid"
+            KSU_REPO_NAME="FinaSU"
+            ksu_label="FinaSU"
+          fi
+          echo "ksu_label=$ksu_label" >> "$GITHUB_OUTPUT"
+
+          if [ "$ksu_type" = "FINASU" ] && [ "$ksu_ref" = "latest" ]; then
+            latest_tag=""
+            for attempt in 1 2 3; do
+              latest_tag=$(gh api "repos/${KSU_REPO_OWNER}/${KSU_REPO_NAME}/releases/latest" --jq '.tag_name' 2>/dev/null || true)
+              [ -n "$latest_tag" ] && break
+              sleep 5
+            done
+            ksu_ref="${latest_tag:-master}"
+          fi
+          echo "ksu_resolved_ref=$ksu_ref" >> "$GITHUB_OUTPUT"
+
+          QUERY='query($owner: String!, $name: String!, $headRef: String!, $tagRef: String!, $objRef: String!) {
+            repository(owner: $owner, name: $name) {
+              hb: ref(qualifiedName: $headRef) { t: target { ... on Commit { o: oid } } }
+              ht: ref(qualifiedName: $tagRef) { t: target { ... on Commit { o: oid } } }
+              ho: object(expression: $objRef) { ... on Commit { o: oid } }
+            }
+          }'
+
+          resolved_sha=""
+          for attempt in 1 2 3; do
+            RESULT=$(gh api graphql -f query="$QUERY" -f owner="$KSU_REPO_OWNER" -f name="$KSU_REPO_NAME" -f headRef="refs/heads/${ksu_ref}" -f tagRef="refs/tags/${ksu_ref}" -f objRef="$ksu_ref" 2>/dev/null || true)
+            if [ -n "$RESULT" ]; then
+              resolved_sha=$(echo "$RESULT" | jq -r '.data.repository | (.hb.t.o // .ht.t.o // .ho.o // "")')
+              [ -n "$resolved_sha" ] && break
+            fi
+            sleep 5
+          done
+          [ -n "$resolved_sha" ] || { echo "::error::Failed to resolve $ksu_type ref '$ksu_ref'"; exit 1; }
+          echo "ksu_resolved_hash=$resolved_sha" >> "$GITHUB_OUTPUT"
+
+          merged_matrix=$(echo "$merged_matrix" | jq --arg resolved_sha "$resolved_sha" 'map(.ksu_resolved_hash = $resolved_sha)')
+
+          # Auto-resolve latest SUSFS commit on gki-android15-6.6
+          SUSFS_REPO="https://gitlab.com/simonpunk/susfs4ksu.git"
+          SUSFS_RAW="https://gitlab.com/simonpunk/susfs4ksu/-/raw"
+          SUSFS_BRANCH="gki-android15-6.6"
+          susfs_sha=""
+          for attempt in 1 2 3 4; do
+            susfs_sha=$(git ls-remote "$SUSFS_REPO" "refs/heads/${SUSFS_BRANCH}" 2>/dev/null | awk '{print $1}' | head -n1 || true)
+            [ -n "$susfs_sha" ] && break
+            sleep 5
+          done
+          [ -n "$susfs_sha" ] || { echo "::error::SUSFS branch '${SUSFS_BRANCH}' unreachable on GitLab"; exit 1; }
+          echo "susfs_hash_android15_6_6=$susfs_sha" >> "$GITHUB_OUTPUT"
+
+          susfs_base_version=$(curl -fsSL --retry 3 --retry-delay 3 "${SUSFS_RAW}/${susfs_sha}/kernel_patches/include/linux/susfs.h" 2>/dev/null \
+            | grep -m1 -oP '#define\s+SUSFS_VERSION\s+"\K[^"]+' || true)
+          if [ -z "$susfs_base_version" ]; then
+            if [ "${{ inputs.make_release }}" = "true" ] && [ "${{ inputs.workflow_mode }}" = "Build & Release" ]; then
+              echo "::error::Unable to read SUSFS_VERSION from susfs.h"
+              exit 1
+            fi
+            susfs_base_version="unknown"
+          fi
+          [[ "$susfs_base_version" != v* && "$susfs_base_version" != "unknown" ]] && susfs_base_version="v$susfs_base_version"
+          echo "susfs_base_version=$susfs_base_version" >> "$GITHUB_OUTPUT"
+
+          merged_matrix=$(echo "$merged_matrix" | jq --arg ssha "$susfs_sha" 'map(. + {susfs_resolved_hash: $ssha}) | sort_by((.os_version | gsub("A"; "") | tonumber? // 0) * -1, .model)')
+          final_count=$(echo "$merged_matrix" | jq 'length')
+          echo "count=$final_count" >> "$GITHUB_OUTPUT"
+
+          matrix_A16=$(echo "$merged_matrix" | jq -c 'map(select(.os_version == "A16")) | {include: .}')
+          matrix_A15=$(echo "$merged_matrix" | jq -c 'map(select(.os_version == "A15")) | {include: .}')
+          echo "matrix_A16=$matrix_A16" >> "$GITHUB_OUTPUT"
+          echo "matrix_A15=$matrix_A15" >> "$GITHUB_OUTPUT"
+          echo "matrix=$(jq -c '{ include: . }' <<< "$merged_matrix")" >> "$GITHUB_OUTPUT"
+          echo "$merged_matrix" | jq '.' > final_matrix.json
+          echo "✅ Resolved $final_count build job(s): $ksu_label ($ksu_ref -> ${resolved_sha:0:8}), SUSFS $susfs_base_version (${susfs_sha:0:8})"
+          echo "::endgroup::"
+
+      - name: Upload build matrix
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-matrix
+          path: final_matrix.json
+          retention-days: 1
+
+      - name: Build Plan Summary
+        run: |
+          {
+            echo "# OP13 / 13T / 13s Kernel Build Plan"
+            echo "- **Devices**: ${{ steps.set-matrix.outputs.count }} (\`${{ inputs.op_model }}\`, \`${{ inputs.android_version_filter }}\`)"
+            echo "- **Root**: ${{ steps.set-matrix.outputs.ksu_label }} (\`${{ steps.set-matrix.outputs.ksu_resolved_ref }}\` -> \`${{ steps.set-matrix.outputs.ksu_resolved_hash }}\`)"
+            echo "- **SUSFS (Built-in)**: \`${{ steps.set-matrix.outputs.susfs_base_version }}\` (\`gki-android15-6.6\` -> \`${{ steps.set-matrix.outputs.susfs_hash_android15_6_6 }}\`)"
+            echo "- **Gaming**: \`${{ inputs.enable_gaming_opt }}\` | **Battery**: \`${{ inputs.enable_battery_opt }}\` | **Network**: \`${{ inputs.enable_network_opt }}\` | **ZRAM LZ4/ZSTD**: \`${{ inputs.enable_zram_lz4_zstd }}\` | **WireGuard**: \`${{ inputs.enable_wireguard }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  mirror_toolchain:
+    needs: set-op-model
+    if: ${{ inputs.sync_toolchains }}
+    uses: ./.github/workflows/mirror-toolchains.yml
+    secrets: inherit
+
+  prepare_ccache:
+    name: Prepare ccache binary
+    if: ${{ inputs.workflow_mode == 'Build & Release' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download custom ccache once
+        run: |
+          set -uo pipefail
+          url="https://github.com/cctv18/ccache-ECS/releases/download/ccache-ECS-v1.0/linux-x86_64-glibc-binary.zip"
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            if curl -LfsS --connect-timeout 30 --max-time 120 "$url" -o /tmp/ccache.zip && unzip -o /tmp/ccache.zip -d /tmp; then
+              ok=1
+              break
+            fi
+            sleep $((attempt * 5))
+          done
+          if [ "$ok" = 1 ]; then
+            mv /tmp/ccache ./ccache
+          else
+            rm -f ./ccache
+          fi
+      - name: Upload ccache artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ccache-binary
+          path: ccache
+          retention-days: 1
+          if-no-files-found: ignore
+
+  build-A16:
+    name: build-A16 (${{ matrix.model }}, ${{ matrix.ksu_type }})
+    needs: [set-op-model, prepare_ccache, mirror_toolchain]
+    if: |
+      !cancelled() &&
+      needs.set-op-model.result == 'success' &&
+      (needs.mirror_toolchain.result == 'success' || needs.mirror_toolchain.result == 'skipped') &&
+      inputs.workflow_mode == 'Build & Release' &&
+      fromJSON(needs.set-op-model.outputs.matrix_A16).include[0] != null
+    runs-on: ubuntu-24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      LDCACHE_DIR: ${{ github.workspace }}/.ld_cache
+      CCACHE_LOGFILE: ${{ github.workspace }}/ccache.log
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.set-op-model.outputs.matrix_A16) }}
+    timeout-minutes: 180
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+      - name: Get prebuilt ccache
+        uses: actions/download-artifact@v8
+        with:
+          name: ccache-binary
+          path: ccache-dl
+        continue-on-error: true
+      - name: Set up ccache
+        run: |
+          if [ -f ccache-dl/ccache ]; then
+            sudo cp ccache-dl/ccache /usr/local/bin/ccache
+            sudo chmod +x /usr/local/bin/ccache
+          elif ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=5 update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends ccache
+          fi
+          ccache --version
+      - name: Build Kernel
+        uses: ./.github/actions/build-kernel
+        with:
+          op_config_json: ${{ toJSON(matrix) }}
+          ksu_type: ${{ matrix.ksu_type }}
+          ksu_branch_or_hash: ${{ matrix.ksu_resolved_hash }}
+          susfs_commit_hash_or_branch: ${{ matrix.susfs_resolved_hash }}
+          custom_uname: ${{ inputs.custom_uname }}
+          enable_gaming_opt: ${{ inputs.enable_gaming_opt }}
+          enable_battery_opt: ${{ inputs.enable_battery_opt }}
+          enable_network_opt: ${{ inputs.enable_network_opt }}
+          bbr3_as_default: ${{ inputs.bbr3_as_default }}
+          enable_wireguard: ${{ inputs.enable_wireguard }}
+          enable_zram_lz4_zstd: ${{ inputs.enable_zram_lz4_zstd }}
+          enable_cve_fixes: ${{ inputs.enable_cve_fixes }}
+          enable_vendor_hook_fix: ${{ inputs.enable_vendor_hook_fix }}
+          enable_kpm: ${{ inputs.enable_kpm }}
+          enable_susfs_log: ${{ inputs.enable_susfs_log }}
+          optimize_level: ${{ inputs.optimize_level }}
+          mlgo: ${{ inputs.mlgo }}
+          build_timestamp: ${{ inputs.build_timestamp }}
+          clean: ${{ inputs.clean_build }}
+          debug: ${{ inputs.debug }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+  build-A15:
+    name: build-A15 (${{ matrix.model }}, ${{ matrix.ksu_type }})
+    needs: [set-op-model, prepare_ccache, mirror_toolchain]
+    if: |
+      !cancelled() &&
+      needs.set-op-model.result == 'success' &&
+      (needs.mirror_toolchain.result == 'success' || needs.mirror_toolchain.result == 'skipped') &&
+      inputs.workflow_mode == 'Build & Release' &&
+      fromJSON(needs.set-op-model.outputs.matrix_A15).include[0] != null
+    runs-on: ubuntu-24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      LDCACHE_DIR: ${{ github.workspace }}/.ld_cache
+      CCACHE_LOGFILE: ${{ github.workspace }}/ccache.log
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.set-op-model.outputs.matrix_A15) }}
+    timeout-minutes: 180
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+      - name: Get prebuilt ccache
+        uses: actions/download-artifact@v8
+        with:
+          name: ccache-binary
+          path: ccache-dl
+        continue-on-error: true
+      - name: Set up ccache
+        run: |
+          if [ -f ccache-dl/ccache ]; then
+            sudo cp ccache-dl/ccache /usr/local/bin/ccache
+            sudo chmod +x /usr/local/bin/ccache
+          elif ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=5 update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends ccache
+          fi
+          ccache --version
+      - name: Build Kernel
+        uses: ./.github/actions/build-kernel
+        with:
+          op_config_json: ${{ toJSON(matrix) }}
+          ksu_type: ${{ matrix.ksu_type }}
+          ksu_branch_or_hash: ${{ matrix.ksu_resolved_hash }}
+          susfs_commit_hash_or_branch: ${{ matrix.susfs_resolved_hash }}
+          custom_uname: ${{ inputs.custom_uname }}
+          enable_gaming_opt: ${{ inputs.enable_gaming_opt }}
+          enable_battery_opt: ${{ inputs.enable_battery_opt }}
+          enable_network_opt: ${{ inputs.enable_network_opt }}
+          bbr3_as_default: ${{ inputs.bbr3_as_default }}
+          enable_wireguard: ${{ inputs.enable_wireguard }}
+          enable_zram_lz4_zstd: ${{ inputs.enable_zram_lz4_zstd }}
+          enable_cve_fixes: ${{ inputs.enable_cve_fixes }}
+          enable_vendor_hook_fix: ${{ inputs.enable_vendor_hook_fix }}
+          enable_kpm: ${{ inputs.enable_kpm }}
+          enable_susfs_log: ${{ inputs.enable_susfs_log }}
+          optimize_level: ${{ inputs.optimize_level }}
+          mlgo: ${{ inputs.mlgo }}
+          build_timestamp: ${{ inputs.build_timestamp }}
+          clean: ${{ inputs.clean_build }}
+          debug: ${{ inputs.debug }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+  trigger-release:
+    needs: [set-op-model, build-A16, build-A15]
+    if: |
+      !cancelled() &&
+      inputs.workflow_mode == 'Build & Release' &&
+      inputs.make_release == true &&
+      (needs.build-A16.result == 'success' || needs.build-A16.result == 'skipped') &&
+      (needs.build-A15.result == 'success' || needs.build-A15.result == 'skipped') &&
+      (needs.build-A16.result == 'success' || needs.build-A15.result == 'success')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Generate Release Tag
+        id: generate_tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          KSU_TYPE=$(echo '${{ needs.set-op-model.outputs.ksu_options_normalized }}' | jq -r '.[0].type')
+          SUSFS_VER="${{ needs.set-op-model.outputs.susfs_base_version }}"
+          DATE_STAMP=$(date -u +%Y%m%d-%H%M)
+          if [ -n "${{ inputs.custom_release_tag }}" ]; then
+            NEW_TAG="${{ inputs.custom_release_tag }}"
+          else
+            NEW_TAG="${KSU_TYPE}-${SUSFS_VER}-${DATE_STAMP}"
+          fi
+          echo "tag_name=$NEW_TAG" >> "$GITHUB_OUTPUT"
+          echo "release_title=OnePlus 13/13T/13s (${KSU_TYPE} + Built-in SUSFS ${SUSFS_VER})" >> "$GITHUB_OUTPUT"
+
+      - name: Download Built Artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PYEOF'
+          import os, json, time, urllib.request, urllib.error
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["REPO"]
+          run_id = os.environ["TARGET_RUN_ID"]
+          dest_dir = "./downloaded-artifacts"
+          os.makedirs(dest_dir, exist_ok=True)
+
+          def api_get(url):
+              req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "User-Agent": "op13-release"})
+              for attempt in range(5):
+                  try:
+                      return urllib.request.urlopen(req, timeout=120)
+                  except urllib.error.HTTPError as e:
+                      if e.code in (403, 429, 502, 503):
+                          time.sleep(2 * (attempt + 1))
+                          continue
+                      raise
+
+          artifacts = []
+          page = 1
+          while True:
+              with api_get(f"https://api.github.com/repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100&page={page}") as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+              batch = data.get("artifacts", [])
+              artifacts.extend(batch)
+              if len(batch) < 100 or len(artifacts) >= data.get("total_count", 0):
+                  break
+              page += 1
+
+          to_dl = [
+              a for a in artifacts
+              if not a.get("expired")
+              and a["name"] not in ("ccache-binary",)
+              and not a["name"].startswith("rejects_")
+              and not a["name"].endswith("_ccache.log")
+          ]
+
+          def dl(a):
+              out = os.path.join(dest_dir, "matrix.json" if a["name"] == "build-matrix" else a["name"])
+              with api_get(a["archive_download_url"]) as r, open(out, "wb") as f:
+                  f.write(r.read())
+              return out
+
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              for fut in as_completed([pool.submit(dl, a) for a in to_dl]):
+                  print("Downloaded:", fut.result())
+          PYEOF
+
+      - name: Download FinaSU Manager APK
+        if: ${{ fromJSON(needs.set-op-model.outputs.ksu_options_normalized)[0].type == 'FINASU' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p ./downloaded-artifacts
+          gh release download --repo LyraVoid/FinaSU --pattern '*.apk' --dir ./downloaded-artifacts --clobber || true
+
+      - name: Download KSUN Manager APK
+        if: ${{ fromJSON(needs.set-op-model.outputs.ksu_options_normalized)[0].type == 'KSUN' }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p ./downloaded-artifacts
+          gh release download --repo KernelSU-Next/KernelSU-Next --pattern '*.apk' --dir ./downloaded-artifacts --clobber || true
+
+      - name: Generate Release Notes
+        id: generate_notes
+        run: |
+          set -euo pipefail
+          {
+            echo "## OnePlus 13 / 13T / 13s — Custom Kernel Build (SM8750, GKI 6.6)"
+            echo ""
+            echo "### Root & Stealth (Built-in, Zero LKM)"
+            echo "- **Root:** ${{ needs.set-op-model.outputs.ksu_label }} (\`${{ needs.set-op-model.outputs.ksu_resolved_ref }}\`, \`${{ needs.set-op-model.outputs.ksu_resolved_hash }}\`)"
+            echo "- **SUSFS:** \`${{ needs.set-op-model.outputs.susfs_base_version }}\` (\`gki-android15-6.6\` -> \`${{ needs.set-op-model.outputs.susfs_hash_android15_6_6 }}\`)"
+            echo ""
+            echo "### Enabled Optimization Profile"
+            echo "- **Gaming & Perf:** \`${{ inputs.enable_gaming_opt }}\` (HMBird/FengChi, NTSync, CPU/Mem/F2FS micro-opts, ADIOS/Re:Kernel auto-detect)"
+            echo "- **Battery & Thermal:** \`${{ inputs.enable_battery_opt }}\` (Wakelock cap, s2idle/PCIe/min-freq/logspam, MGLRU, SDP 900mA, SUSFS log: \`${{ inputs.enable_susfs_log }}\`)"
+            echo "- **Network & Firewall:** \`${{ inputs.enable_network_opt }}\` (BBRv3, default BBRv3: \`${{ inputs.bbr3_as_default }}\`, CAKE/FQ_CODEL/PIE, WireGuard: \`${{ inputs.enable_wireguard }}\`, TTL/HL, IPSet+XT_SET, IPv6 NAT)"
+            echo "- **ZRAM LZ4-ARMv8 / ZSTD:** \`${{ inputs.enable_zram_lz4_zstd }}\` (modular \`ZRAM=m\` / \`ZSMALLOC=m\` for custom recovery compatibility)"
+            echo "- **Stability:** CVE-2026-43499 guard: \`${{ inputs.enable_cve_fixes }}\`, Vendor hook \`android_vh_mm_get_zone_mark\`: \`${{ inputs.enable_vendor_hook_fix }}\`, Baseband Guard (boot/recovery writable)"
+            echo ""
+            echo "### Packaged Files"
+            find ./downloaded-artifacts -maxdepth 1 -type f \( -name '*.zip' -o -name '*.apk' \) | sort | while read -r f; do
+              sha=$(sha256sum "$f" | awk '{print $1}')
+              echo "- \`$(basename "$f")\` — \`$sha\`"
+            done
+          } > release_notes.md
+
+      - name: Create GitHub Release & Upload Assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.generate_tag.outputs.tag_name }}"
+          TITLE="${{ steps.generate_tag.outputs.release_title }}"
+          gh release create "$TAG" --title "$TITLE" --notes-file release_notes.md ./downloaded-artifacts/*.zip ./downloaded-artifacts/*.apk
+
+      - name: Notify Telegram (if configured)
+        if: ${{ success() && secrets.TELEGRAM_BOT_TOKEN != '' && secrets.TELEGRAM_CHAT_ID != '' }}
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RELEASE_TAG: ${{ steps.generate_tag.outputs.tag_name }}
+          RELEASE_URL: https://github.com/${{ github.repository }}/releases/tag/${{ steps.generate_tag.outputs.tag_name }}
+        run: |
+          python3 scripts/notify_telegram.py || true

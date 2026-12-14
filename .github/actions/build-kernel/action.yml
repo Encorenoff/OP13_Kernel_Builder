@@ -1,0 +1,1659 @@
+name: 'Build OP13/13T/13s Kernel (Built-in FinaSU / KSUN + Auto-SUSFS)'
+description: 'Builds optimized SM8750 GKI 6.6 kernels for OnePlus 13, 13T, and 13s with built-in FinaSU or KernelSU Next and built-in SUSFS (no LKM)'
+
+inputs:
+  op_config_json:
+    description: 'JSON string containing full device config'
+    required: true
+    type: string
+  ksu_type:
+    description: 'Root type (FINASU or KSUN)'
+    required: true
+    type: choice
+    options:
+      - FINASU
+      - KSUN
+  ksu_branch_or_hash:
+    description: 'KSU branch, tag, or commit hash (empty = default for ksu_type)'
+    required: false
+    type: string
+    default: ''
+  susfs_commit_hash_or_branch:
+    description: 'Resolved SUSFS branch or commit hash (empty = auto gki-android15-6.6)'
+    required: false
+    type: string
+    default: ''
+  custom_uname:
+    description: 'Custom kernel uname suffix override (empty = config default)'
+    required: false
+    type: string
+    default: ''
+  build_timestamp:
+    description: 'Custom kernel build timestamp shown in uname -a'
+    required: false
+    type: string
+    default: ''
+  enable_gaming_opt:
+    description: 'Enable gaming & performance optimizations (HMBird, NTSync, CPU/Mem/F2FS micro-opts, ADIOS/Re:Kernel)'
+    required: false
+    type: boolean
+    default: true
+  enable_battery_opt:
+    description: 'Enable battery & thermal optimizations (wakelock cap, s2idle/PCIe/min-freq/logspam, MGLRU, SDP 900mA)'
+    required: false
+    type: boolean
+    default: true
+  enable_network_opt:
+    description: 'Enable network optimizations (BBRv3, CAKE/FQ_CODEL/PIE, sk_mem, TTL/HL, IPSet+XT_SET, IPv6 NAT)'
+    required: false
+    type: boolean
+    default: true
+  bbr3_as_default:
+    description: 'Set BBRv3 as default TCP congestion control'
+    required: false
+    type: boolean
+    default: true
+  enable_wireguard:
+    description: 'Enable in-kernel WireGuard (CONFIG_WIREGUARD=y)'
+    required: false
+    type: boolean
+    default: true
+  enable_zram_lz4_zstd:
+    description: 'Apply SM8750 LZ4-ARMv8 + ZSTD ZRAM optimizations (keeps ZRAM=m and ZSMALLOC=m for recovery safety)'
+    required: false
+    type: boolean
+    default: true
+  enable_cve_fixes:
+    description: 'Apply dry-run guarded SM8750 CVE fixes (CVE-2026-43499 rtmutex)'
+    required: false
+    type: boolean
+    default: true
+  enable_vendor_hook_fix:
+    description: 'Restore missing stock vendor hook android_vh_mm_get_zone_mark for OOS/COS OTA modules'
+    required: false
+    type: boolean
+    default: true
+  enable_kpm:
+    description: 'Enable CONFIG_KPM=y (when supported by selected root solution)'
+    required: false
+    type: boolean
+    default: false
+  enable_susfs_log:
+    description: 'Enable SUSFS kernel debug logging (off by default to save battery)'
+    required: false
+    type: boolean
+    default: false
+  optimize_level:
+    description: 'Compiler optimization level (O2 or O3)'
+    required: false
+    type: string
+    default: O2
+  mlgo:
+    description: 'Enable MLGO (Machine Learning Guided Optimization)'
+    required: false
+    type: boolean
+    default: true
+  clean:
+    description: 'Force clean build without ccache acceleration'
+    required: false
+    type: boolean
+    default: false
+  debug:
+    description: 'Enable dumping debug related artifacts'
+    required: false
+    type: boolean
+    default: false
+  github_token:
+    description: 'GitHub Token'
+    required: true
+
+outputs:
+  kernel_version:
+    description: 'Full kernel version string'
+    value: ${{ steps.save_metadata.outputs.kernel_version }}
+  ksu_version:
+    description: 'KernelSU version number'
+    value: ${{ steps.save_metadata.outputs.ksu_version }}
+  ksu_type:
+    description: 'Root variant'
+    value: ${{ steps.save_metadata.outputs.ksu_type }}
+  susfs_version:
+    description: 'SUSFS version string'
+    value: ${{ steps.save_metadata.outputs.susfs_version }}
+  build_timestamp:
+    description: 'Effective kernel build timestamp used in uname -a'
+    value: ${{ steps.save_metadata.outputs.build_timestamp }}
+  image_sha256:
+    description: 'SHA256 hash of kernel Image'
+    value: ${{ steps.collect_stats.outputs.image_sha256 }}
+  zip_sha256:
+    description: 'SHA256 hash of AnyKernel3 Zip'
+    value: ${{ steps.create_zip.outputs.zip_sha256 }}
+  warnings:
+    description: 'Number of compiler warnings'
+    value: ${{ steps.collect_stats.outputs.warnings_count }}
+  build_time:
+    description: 'Total build time in seconds'
+    value: ${{ steps.collect_stats.outputs.build_time }}
+  ccache_hit_rate:
+    description: 'ccache hit rate percentage'
+    value: ${{ steps.ccache_stats.outputs.hit_rate }}
+  ccache_direct_rate:
+    description: 'ccache direct hit rate percentage'
+    value: ${{ steps.ccache_stats.outputs.direct_rate }}
+  zip_name:
+    description: 'Name of the generated flashable ZIP'
+    value: ${{ steps.create_zip.outputs.zip_name }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Get Action info
+      shell: bash
+      env:
+        ACTION_REPO_VAL: ${{ github.action_repository }}
+        ACTION_REF_VAL: ${{ github.action_ref }}
+      run: |
+        set -euo pipefail
+        echo "ACTION_REPO=$ACTION_REPO_VAL" >> "$GITHUB_ENV"
+        echo "ACTION_REF=$ACTION_REF_VAL" >> "$GITHUB_ENV"
+
+    - name: Checkout Code
+      uses: actions/checkout@v6
+      with:
+        repository: ${{ env.ACTION_REPO }}
+        ref: ${{ env.ACTION_REF }}
+        path: action-source
+        fetch-depth: 1
+
+    - name: Parse op_config_json
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo '${{ inputs.op_config_json }}' > /tmp/config.json
+        jq -r 'to_entries[] | "OP_\(.key | ascii_upcase)=\(.value)"' /tmp/config.json >> "$GITHUB_ENV"
+        echo "Parsed config:"
+        jq '.' /tmp/config.json
+
+    - name: Validate Inputs
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Validate inputs"
+        errors=()
+
+        case "${{ inputs.ksu_type }}" in
+          FINASU|KSUN) ;;
+          *) errors+=("Unsupported ksu_type '${{ inputs.ksu_type }}'. Only built-in FINASU or KSUN are supported.") ;;
+        esac
+
+        if [[ -z "${OP_MODEL:-}" ]] || [[ ! "$OP_MODEL" =~ ^OP13 ]]; then
+          errors+=("Only OP13 / OP13T / OP13S models are supported. Got: '${OP_MODEL:-}'")
+        fi
+        if [[ -z "${OP_SOC:-}" ]] || [[ ! "$OP_SOC" =~ ^[A-Za-z0-9_-]+$ ]]; then
+          errors+=("Invalid OP_SOC: '${OP_SOC:-}'")
+        fi
+        if [[ -z "${OP_BRANCH:-}" ]] || [[ ! "$OP_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+          errors+=("Invalid OP_BRANCH: '${OP_BRANCH:-}'")
+        fi
+        if [[ -z "${OP_MANIFEST:-}" ]] || [[ ! "$OP_MANIFEST" =~ \.xml$ ]] || [[ "$OP_MANIFEST" =~ [[:space:]] ]]; then
+          errors+=("Invalid OP_MANIFEST: '${OP_MANIFEST:-}'")
+        fi
+        if [[ "${OP_ANDROID_VERSION:-}" != "android15" ]] || [[ "${OP_KERNEL_VERSION:-}" != "6.6" ]]; then
+          errors+=("Expected android15 / 6.6 for SM8750 OP13 series, got '${OP_ANDROID_VERSION:-}' / '${OP_KERNEL_VERSION:-}'")
+        fi
+        if [[ -z "${OP_OS_VERSION:-}" ]] || [[ ! "$OP_OS_VERSION" =~ ^A ]]; then
+          errors+=("Invalid OP_OS_VERSION: '${OP_OS_VERSION:-}'")
+        fi
+
+        for bool_name in OP_HMBIRD OP_OPT OP_DS OP_BBG OP_BBR OP_BBR3 OP_TTL OP_IP_SET OP_UNICODE OP_NTSYNC OP_SDP900MA OP_RUST_BUILD; do
+          val="${!bool_name:-}"
+          if [[ "$val" != "true" && "$val" != "false" ]]; then
+            errors+=("$bool_name must be 'true' or 'false'. Got: '$val'")
+          fi
+        done
+
+        case "${{ inputs.optimize_level }}" in
+          O2|O3) ;;
+          *) errors+=("optimize_level must be O2 or O3. Got: '${{ inputs.optimize_level }}'") ;;
+        esac
+
+        if [ ${#errors[@]} -ne 0 ]; then
+          for err in "${errors[@]}"; do
+            echo "  - $err" >&2
+          done
+          echo "::error::Input validation failed."
+          exit 1
+        fi
+
+        # Built-in SUSFS is mandatory for all builds (zero LKM)
+        echo "OP_SUSFS=true" >> "$GITHUB_ENV"
+        echo "✅ Input validation passed (Built-in ${{ inputs.ksu_type }} + Built-in SUSFS)"
+        echo "::endgroup::"
+
+    - name: Setup Base Environment
+      shell: bash
+      run: |
+        set -euo pipefail
+        CONFIG="$OP_MODEL"
+        mkdir -p "$CONFIG"
+        echo "CONFIG=$CONFIG" >> "$GITHUB_ENV"
+        REPO="/usr/local/bin/repo"
+        if [ ! -x "$REPO" ]; then
+          curl -sSL https://storage.googleapis.com/git-repo-downloads/repo -o "$REPO"
+          chmod +x "$REPO"
+        fi
+        echo "REPO=$REPO" >> "$GITHUB_ENV"
+
+    - name: Optimize Global Git for Repo Tool
+      shell: bash
+      run: |
+        set -euo pipefail
+        git config --global feature.manyFiles true
+        git config --global core.fsmonitor true
+        git config --global pack.sparse true
+        git config --global http.sslVerify false
+
+    - name: Sync Kernel Source
+      id: sync-kernel-source
+      uses: ./action-source/.github/actions/kernel-source-sync
+      with:
+        source_location: ${{ env.CONFIG }}
+        github_token: ${{ inputs.github_token }}
+        debug: ${{ inputs.debug }}
+
+    - name: Set Dir Paths
+      shell: bash
+      run: |
+        set -euo pipefail
+        CONFIG_DIR="$GITHUB_WORKSPACE/$CONFIG"
+        ARTIFACTS_DIR="$CONFIG_DIR/artifacts"
+        KERNEL_PLATFORM_DIR="$CONFIG_DIR/kernel_platform"
+        COMMON_KERNEL_DIR="$KERNEL_PLATFORM_DIR/common"
+        MSM_KERNEL_DIR="$KERNEL_PLATFORM_DIR/msm-kernel"
+        AK3_DIR="$CONFIG_DIR/AnyKernel3"
+        DEBUG_ARTIFACTS_DIR="$GITHUB_WORKSPACE/debug_artifacts"
+        KERNEL_PATCHES_DIR="$GITHUB_WORKSPACE/kernel_patches"
+        SUSFS_DIR="$GITHUB_WORKSPACE/susfs4ksu"
+        KSUN_DIR="$KERNEL_PLATFORM_DIR/KernelSU-Next"
+        FINASU_DIR="$KERNEL_PLATFORM_DIR/FinaSU"
+        mkdir -p "$ARTIFACTS_DIR" "$DEBUG_ARTIFACTS_DIR"
+
+        {
+          echo "CONFIG_FOLDER=$CONFIG_DIR"
+          echo "ARTIFACTS_FOLDER=$ARTIFACTS_DIR"
+          echo "KERNEL_PLATFORM_FOLDER=$KERNEL_PLATFORM_DIR"
+          echo "COMMON_KERNEL_FOLDER=$COMMON_KERNEL_DIR"
+          echo "MSM_KERNEL_FOLDER=$MSM_KERNEL_DIR"
+          echo "AK3_FOLDER=$AK3_DIR"
+          echo "DEBUG_ARTIFACTS_FOLDER=$DEBUG_ARTIFACTS_DIR"
+          echo "KERNEL_PATCHES_FOLDER=$KERNEL_PATCHES_DIR"
+          echo "SUSFS_FOLDER=$SUSFS_DIR"
+          echo "KSUN_FOLDER=$KSUN_DIR"
+          echo "FINASU_FOLDER=$FINASU_DIR"
+          echo "DEBUG_ZIP_NAME=debug_${OP_MODEL}_${OP_OS_VERSION}.zip"
+        } >> "$GITHUB_ENV"
+
+    - name: Fetch AnyKernel3.1 and Inject Custom Banner
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Fetch AnyKernel3.1"
+        rm -rf "$AK3_FOLDER"
+        if ! git clone --depth 1 https://github.com/sakfi/AnyKernel3.1.git "$AK3_FOLDER"; then
+          echo "::warning::sakfi/AnyKernel3.1 unavailable; falling back to osm0sis/AnyKernel3"
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git "$AK3_FOLDER"
+        fi
+        BANNER_FILE="${GITHUB_WORKSPACE}/action-source/.github/workflows/custom_banner.txt"
+        INJECT_PY="${GITHUB_WORKSPACE}/action-source/.github/actions/build-kernel/inject_banner.py"
+        if [ -f "$BANNER_FILE" ] && [ -f "$INJECT_PY" ]; then
+          python3 "$INJECT_PY" "$BANNER_FILE" "$AK3_FOLDER" || echo "::warning::Banner injection skipped"
+        fi
+        echo "::endgroup::"
+
+    - name: Set Kernel build-tools to Path
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "${KERNEL_PLATFORM_FOLDER}/prebuilts/kernel-build-tools/linux-x86/bin/" >> "$GITHUB_PATH"
+        echo "${KERNEL_PLATFORM_FOLDER}/prebuilts/kernel-build-tools/linux_musl-x86/bin/" >> "$GITHUB_PATH"
+
+    - name: Get Kernel Version Info
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Get kernel version"
+        cd "$COMMON_KERNEL_FOLDER"
+
+        CONFIG_FILES=("build.config.common" "build.config.constants")
+        BRANCH_LINE=""
+        for f in "${CONFIG_FILES[@]}"; do
+          if [ -f "$f" ]; then
+            l=$(grep '^[[:space:]]*BRANCH=' "$f" || true)
+            if [ -n "$l" ]; then BRANCH_LINE="$l"; break; fi
+          fi
+        done
+        [ -n "$BRANCH_LINE" ] || { echo "::error::No BRANCH= found"; exit 1; }
+
+        BRANCH_VALUE="${BRANCH_LINE#*=}"
+        ANDROID_VERSION="${BRANCH_VALUE%-*}"
+        [ -n "$ANDROID_VERSION" ] || { echo "::error::Could not parse android version from $BRANCH_VALUE"; exit 1; }
+
+        VERSION=$(grep '^VERSION *=' Makefile | awk '{print $3}')
+        PATCHLEVEL=$(grep '^PATCHLEVEL *=' Makefile | awk '{print $3}')
+        SUBLEVEL=$(grep '^SUBLEVEL *=' Makefile | awk '{print $3}')
+        FULL_VERSION="$VERSION.$PATCHLEVEL.$SUBLEVEL"
+
+        cd "$ARTIFACTS_FOLDER"
+        echo "$ANDROID_VERSION-$FULL_VERSION" > "${OP_MODEL}_${OP_OS_VERSION}.txt"
+        echo "$OP_OS_VERSION" >> "${OP_MODEL}_${OP_OS_VERSION}.txt"
+
+        {
+          echo "ANDROID_VER=$ANDROID_VERSION"
+          echo "KERNEL_VER=$VERSION.$PATCHLEVEL"
+          echo "TKERNEL_VER=$FULL_VERSION"
+          echo "KERNEL_FULL_VER=$ANDROID_VERSION-$FULL_VERSION"
+          echo "SUSFS_KERNEL_BRANCH=gki-$ANDROID_VERSION-$VERSION.$PATCHLEVEL"
+        } >> "$GITHUB_ENV"
+
+        echo "✅ Detected: $ANDROID_VERSION-$FULL_VERSION (SUSFS branch: gki-$ANDROID_VERSION-$VERSION.$PATCHLEVEL)"
+        echo "::endgroup::"
+
+    - name: Set Build Identity
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "BUILD_USER=OnePlus" >> "$GITHUB_ENV"
+        echo "BUILD_HOST=op13-builder" >> "$GITHUB_ENV"
+
+    - name: Check or Detect Clang
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Detect Clang"
+        CLANG_FOUND=false
+        CLANG_BIN=""
+
+        if [ -n "${OP_ZYC_COMPILER:-}" ]; then
+          echo "Downloading ZyC Clang: $OP_ZYC_COMPILER"
+          ZYC_DIR="$CONFIG_FOLDER/compiler/zyc"
+          TEMP_TAR="$CONFIG_FOLDER/compiler.tar.gz"
+          mkdir -p "$ZYC_DIR"
+          download_success=false
+          for attempt in 1 2 3 4 5; do
+            if curl -L --fail --retry 3 --retry-delay 5 --connect-timeout 60 -o "$TEMP_TAR" "$OP_ZYC_COMPILER"; then
+              download_success=true
+              break
+            fi
+            rm -f "$TEMP_TAR" 2>/dev/null || true
+            sleep 8
+          done
+          if [ "$download_success" = true ]; then
+            tar -xzf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null || true
+            tar -xzf "$TEMP_TAR" -C "$ZYC_DIR" 2>/dev/null || true
+            rm -f "$TEMP_TAR"
+            if [ -x "$ZYC_DIR/bin/clang" ]; then
+              CLANG_BIN="$ZYC_DIR/bin"
+              CLANG_FOUND=true
+            fi
+          fi
+        elif [ -n "${OP_C_COMPILER:-}" ] && [ -x "$CONFIG_FOLDER/$OP_C_COMPILER/clang" ]; then
+          CLANG_BIN="$CONFIG_FOLDER/$OP_C_COMPILER"
+          CLANG_FOUND=true
+        fi
+
+        if [ "$CLANG_FOUND" = false ]; then
+          for base in "$KERNEL_PLATFORM_FOLDER/prebuilts" "$KERNEL_PLATFORM_FOLDER/prebuilts-master"; do
+            [ -d "$base/clang/host/linux-x86" ] || continue
+            latest=$(ls -d "$base/clang/host/linux-x86/clang-r"* 2>/dev/null | sort -V | tail -n1 || true)
+            if [ -n "$latest" ] && [ -x "$latest/bin/clang" ]; then
+              CLANG_BIN="$latest/bin"
+              CLANG_FOUND=true
+              break
+            fi
+          done
+        fi
+
+        if [ "$CLANG_FOUND" = false ] && command -v clang >/dev/null 2>&1; then
+          CLANG_BIN="$(dirname "$(command -v clang)")"
+          CLANG_FOUND=true
+        fi
+
+        [ "$CLANG_FOUND" = true ] || { echo "::error::No clang toolchain found"; exit 1; }
+
+        CLANG_VERSION="$("$CLANG_BIN/clang" --version | head -n1)"
+        short="$("${CLANG_BIN}/clang" --version | sed -n '1s/.*clang-r\([0-9.]\+\).*/\1/p')"
+        [ -n "$short" ] || short="$("${CLANG_BIN}/clang" --version | sha256sum | cut -c1-8)"
+
+        {
+          echo "CLANG_BIN_PATH=$CLANG_BIN"
+          echo "CLANG_VERSION=$CLANG_VERSION"
+          echo "CLANG_VERSION_SHORT=$short"
+          echo "LIBCLANG_PATH=$CLANG_BIN/../lib"
+        } >> "$GITHUB_ENV"
+        echo "$CLANG_BIN" >> "$GITHUB_PATH"
+        echo "✅ Detected Clang: $CLANG_VERSION ($short)"
+        echo "::endgroup::"
+
+    - name: Restore ccache cache
+      id: restore-ccache-cache
+      uses: ./action-source/.github/actions/cache/restore
+      if: ${{ inputs.clean == false || inputs.clean == 'false' }}
+      with:
+        cache_path: ${{ env.CCACHE_DIR }}
+        cache_key: ${{ inputs.ksu_type }}-v3-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-${{ env.CLANG_VERSION_SHORT }}
+        cache_bucket: "ccache-cache"
+        debug: ${{ inputs.debug }}
+        restore_keys: |
+          ${{ inputs.ksu_type }}-v3-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-
+          ${{ inputs.ksu_type }}-v3-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-
+
+    - name: Check and Prepare Caches
+      shell: bash
+      run: |
+        echo "::group::Check ccache"
+        set -euo pipefail
+        echo "/usr/lib/ccache" >> "$GITHUB_PATH"
+        if [ -d "$CCACHE_DIR" ] && find "$CCACHE_DIR" -maxdepth 2 -type f -print -quit 2>/dev/null | grep -q .; then
+          ccache -s | head -n 20
+          find "${{ env.CCACHE_DIR }}" -type f -exec touch -t "$(date -d '1 day ago' +%Y%m%d%H%M)" {} +
+        else
+          echo "No existing ccache - building from scratch"
+        fi
+        ccache -z
+        rm -f "$CCACHE_DIR/ccache.log"
+        sed -i '1i // CI_RUN_ID: ${{ github.run_id }}' "$COMMON_KERNEL_FOLDER/kernel/configs.c"
+        sed -i '1i // ccache:disable' "$COMMON_KERNEL_FOLDER/kernel/configs.c"
+        echo "::endgroup::"
+
+    - name: Fetch SusFS and Other Dependencies
+      shell: bash
+      run: |
+        echo "::group::Fetch dependencies"
+        set -euo pipefail
+        SUSFS_INPUT="${{ inputs.susfs_commit_hash_or_branch }}"
+        KERNEL_KEY="${{ env.ANDROID_VER }}-${{ env.KERNEL_VER }}"
+        if [ -z "$SUSFS_INPUT" ]; then
+          SUSFS_BRANCH="gki-${KERNEL_KEY}"
+          echo "ℹ️  Using default SUSFS branch for $KERNEL_KEY: $SUSFS_BRANCH"
+        else
+          SUSFS_BRANCH="$SUSFS_INPUT"
+          echo "🔧 Using resolved SUSFS ref: $SUSFS_BRANCH"
+        fi
+
+        retry_fetch_archive() {
+          local url="$1"
+          local branch="${2:-main}"
+          local max_attempts=3
+          local attempt=1
+          local repo_name
+          repo_name=$(basename "$url" .git)
+          local safe_branch
+          safe_branch=$(echo "$branch" | tr '/' '_')
+          local archive_name="${repo_name}_${safe_branch}.tar.gz"
+          local shm_path="/dev/shm/$archive_name"
+          local nproc_val
+          nproc_val=$(nproc 2>/dev/null || echo 4)
+
+          local download_url=""
+          if [[ "$url" == *"github.com"* ]]; then
+            download_url="${url%.git}/archive/refs/heads/${branch}.tar.gz"
+          elif [[ "$url" == *"gitlab.com"* ]]; then
+            local project_path
+            project_path=$(echo "$url" | sed -E 's#^https?://gitlab\.com/##; s#\.git$##; s#/#%2F#g')
+            download_url="https://gitlab.com/api/v4/projects/${project_path}/repository/archive.tar.gz?sha=${branch}"
+          else
+            return 1
+          fi
+
+          while [ $attempt -le $max_attempts ]; do
+            if aria2c -x4 -s4 -j8 -k1M --retry-wait=2 --max-tries=4 -d "/dev/shm" -o "$archive_name" --allow-overwrite=true --quiet "$download_url"; then
+              mkdir -p "$repo_name"
+              if tar -I "pigz -p $nproc_val -b 256" -x --record-size=1M -f "$shm_path" -C "$repo_name" --strip-components=1 --no-same-owner; then
+                rm -f "$shm_path"
+                return 0
+              fi
+            fi
+            rm -rf "$repo_name" "$shm_path" 2>/dev/null || true
+            sleep $((attempt * 4))
+            attempt=$((attempt + 1))
+          done
+          return 1
+        }
+
+        retry_clone() {
+          local url="$1"
+          local branch="${2:-main}"
+          local dir
+          dir="$(basename "$url" .git)"
+          for attempt in 1 2 3; do
+            if git clone --branch "$branch" --depth 1 "$url" "$dir"; then
+              return 0
+            fi
+            rm -rf "$dir" 2>/dev/null || true
+            sleep $((attempt * 5))
+          done
+          return 1
+        }
+
+        retry_clone "https://github.com/WildKernels/kernel_patches.git" "main"
+
+        SUSFS_FETCH_SUCCESS=false
+        if retry_fetch_archive "https://gitlab.com/simonpunk/susfs4ksu.git" "$SUSFS_BRANCH"; then
+          SUSFS_FETCH_SUCCESS=true
+        else
+          echo "⚠️ GitLab archive download failed (possible 403). Falling back to direct git fetch..."
+          rm -rf susfs4ksu 2>/dev/null || true
+          for attempt in 1 2 3; do
+            if mkdir -p susfs4ksu && (
+                cd susfs4ksu
+                git init -q
+                git config advice.detachedHead false
+                git remote add origin "https://gitlab.com/simonpunk/susfs4ksu.git"
+                git fetch --depth 1 origin "$SUSFS_BRANCH" 2>/dev/null || git fetch --depth 50 origin "$SUSFS_BRANCH" 2>/dev/null || git fetch --depth 1 origin 2>/dev/null
+                git checkout -f "$SUSFS_BRANCH" 2>/dev/null || git checkout -f FETCH_HEAD 2>/dev/null
+            ); then
+              SUSFS_FETCH_SUCCESS=true
+              break
+            fi
+            rm -rf susfs4ksu 2>/dev/null || true
+            sleep $((attempt * 5))
+          done
+        fi
+
+        [ "$SUSFS_FETCH_SUCCESS" = true ] || { echo "::error::Failed to fetch susfs4ksu ($SUSFS_BRANCH)"; exit 1; }
+        echo "SUSFS_COMMIT_SHA=$SUSFS_BRANCH" >> "$GITHUB_ENV"
+        echo "✅ Dependencies fetched"
+        echo "::endgroup::"
+
+    - name: Clean Up ABI Protected Exports
+      shell: bash
+      run: |
+        echo "::group::Clean Up ABI Protected Exports"
+        set -euo pipefail
+        cd "$KERNEL_PLATFORM_FOLDER"
+        rm -f common/android/abi_gki_protected_exports_* || true
+        sed -i 's/protected_modules = \[.*\]/protected_modules = []/' common/modules.bzl || true
+        echo "::endgroup::"
+
+    - name: Add FinaSU (Built-in + Official Manager Sig)
+      shell: bash
+      if: ${{ inputs.ksu_type == 'FINASU' }}
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+      run: |
+        set -euo pipefail
+        echo "::group::Add FinaSU (built-in, SUSFS Inline hooks)"
+        cd "$KERNEL_PLATFORM_FOLDER"
+
+        KSU_INPUT="${{ inputs.ksu_branch_or_hash }}"
+        [ -z "$KSU_INPUT" ] && KSU_INPUT="master"
+        echo "Adding FinaSU ref: $KSU_INPUT"
+
+        rm -rf "$FINASU_FOLDER"
+        cloned=false
+        for attempt in 1 2 3; do
+          if git clone --quiet "https://github.com/LyraVoid/FinaSU" "$FINASU_FOLDER"; then
+            cloned=true
+            break
+          fi
+          rm -rf "$FINASU_FOLDER"
+          sleep 5
+        done
+        [ "$cloned" = true ] || { echo "::error::Failed to clone FinaSU"; exit 1; }
+
+        cd "$FINASU_FOLDER"
+        if ! git checkout -q -f "$KSU_INPUT"; then
+          echo "::error::Cannot check out FinaSU ref '$KSU_INPUT'. Tags: $(git tag --sort=-creatordate | head -5 | tr '\n' ' ')"
+          exit 1
+        fi
+        if [[ "$KSU_INPUT" =~ ^[0-9a-f]{40}$ ]] && [ "$(git rev-parse HEAD)" != "$KSU_INPUT" ]; then
+          echo "::error::FinaSU checkout mismatch"
+          exit 1
+        fi
+        [ -f kernel/Kbuild ] || [ -f kernel/Makefile ] || { echo "::error::FinaSU kernel/ has no Kbuild/Makefile"; exit 1; }
+
+        FINASU_TAG=$(git describe --tags --exact-match 2>/dev/null || true)
+        python3 "${GITHUB_WORKSPACE}/action-source/scripts/bake_finasu_sig.py" "${FINASU_TAG:-latest}" "$FINASU_FOLDER/kernel/Kbuild"
+
+        HAS_INLINE=false
+        if grep -rqs "KSU_HOOK_SUSFS_INLINE" kernel/Kconfig kernel/*/Kconfig 2>/dev/null; then
+          HAS_INLINE=true
+        fi
+
+        # Link FinaSU kernel/ into common/drivers/kernelsu
+        cd "$KERNEL_PLATFORM_FOLDER"
+        DRIVERS_DIR="$COMMON_KERNEL_FOLDER/drivers"
+        rm -rf "$DRIVERS_DIR/kernelsu"
+        ln -sfn "$(realpath --relative-to="$DRIVERS_DIR" "$FINASU_FOLDER/kernel")" "$DRIVERS_DIR/kernelsu"
+        if ! grep -q "kernelsu" "$DRIVERS_DIR/Makefile"; then
+          printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> "$DRIVERS_DIR/Makefile"
+        fi
+        if ! grep -q 'drivers/kernelsu/Kconfig' "$DRIVERS_DIR/Kconfig"; then
+          python3 - "$DRIVERS_DIR/Kconfig" <<'PYEOF'
+        import sys
+        f = sys.argv[1]
+        t = open(f).read()
+        i = t.rfind("endmenu")
+        if i < 0:
+            sys.exit("no endmenu in " + f)
+        t = t[:i] + 'source "drivers/kernelsu/Kconfig"\n' + t[i:]
+        open(f, "w").write(t)
+        PYEOF
+        fi
+        [ -e "$DRIVERS_DIR/kernelsu/Kbuild" ] || [ -e "$DRIVERS_DIR/kernelsu/Makefile" ] || { echo "::error::drivers/kernelsu link broken"; exit 1; }
+
+        cd "$FINASU_FOLDER"
+        COMMITS_COUNT=$(git rev-list --count HEAD)
+        BASE_VERSION=$(grep -rhoP 'KSU_GIT_VERSION\)?\s*\+\s*\K[0-9]{4,6}' kernel/Kbuild kernel/Makefile 2>/dev/null | head -n1 || true)
+        BASE_VERSION=${BASE_VERSION:-30000}
+        KSU_VERSION=$((COMMITS_COUNT + BASE_VERSION))
+        KSU_COMMIT_SHA=$(git rev-parse HEAD)
+        {
+          echo "KSU_COMMIT_SHA=$KSU_COMMIT_SHA"
+          echo "KSU_REPO_DIR=$FINASU_FOLDER"
+          echo "KSUVER=$KSU_VERSION"
+          echo "NEED_HOOKS=false"
+        } >> "$GITHUB_ENV"
+
+        {
+          printf '%s\n' \
+            'CONFIG_KSU=y' \
+            'CONFIG_KSU_SUSFS=y' \
+            'CONFIG_MODULES=y' \
+            'CONFIG_KALLSYMS=y' \
+            'CONFIG_KALLSYMS_ALL=y'
+          if [ "$HAS_INLINE" = true ]; then
+            printf '%s\n' \
+              'CONFIG_KSU_HOOK_SUSFS_INLINE=y' \
+              '# CONFIG_KSU_HOOK_TRACEPOINT is not set'
+          else
+            echo "::warning::Selected FinaSU ref lacks KSU_HOOK_SUSFS_INLINE; using default hooks"
+          fi
+          if [ "${{ inputs.enable_kpm }}" = "true" ]; then
+            printf '%s\n' 'CONFIG_KPM=y'
+          fi
+        } >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+
+        echo "FINASU" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
+        echo "$KSU_VERSION" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
+        echo "✅ FinaSU added (ref: $KSU_INPUT, commit: ${KSU_COMMIT_SHA:0:8}, inline hooks: $HAS_INLINE)"
+        echo "::endgroup::"
+
+    - name: Add KernelSU Next (Built-in)
+      shell: bash
+      if: ${{ inputs.ksu_type == 'KSUN' }}
+      run: |
+        set -euo pipefail
+        echo "::group::Add KernelSU Next (Built-in)"
+        cd "$KERNEL_PLATFORM_FOLDER"
+        KSU_INPUT="${{ inputs.ksu_branch_or_hash }}"
+        if [ -z "$KSU_INPUT" ]; then
+          curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -
+        else
+          curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" | bash -s "$KSU_INPUT"
+        fi
+        if [ -f "$KSUN_FOLDER/.gitmodules" ]; then
+          git -C "$KSUN_FOLDER" submodule update --init --recursive || true
+        fi
+
+        cd "$KSUN_FOLDER/kernel"
+        COMMITS_COUNT=$(/usr/bin/git rev-list --count HEAD)
+        if [ "$COMMITS_COUNT" -lt 2684 ]; then
+          BASE_VERSION=10200
+        else
+          BASE_VERSION=30000
+        fi
+        KSU_VERSION=$((COMMITS_COUNT + BASE_VERSION))
+        sed -i "s/DKSU_VERSION=11998/DKSU_VERSION=${KSU_VERSION}/" Makefile 2>/dev/null || true
+        if [ -f ksu.c ]; then
+          sed -i 's/#if defined(CONFIG_STACKPROTECTOR) && (defined(CONFIG_ARM64) && !defined(CONFIG_STACKPROTECTOR_PER_TASK))/#if 0/' ksu.c || true
+        fi
+
+        cd "$KSUN_FOLDER"
+        KSU_COMMIT_SHA=$(git rev-parse HEAD)
+        {
+          echo "KSU_COMMIT_SHA=$KSU_COMMIT_SHA"
+          echo "KSU_REPO_DIR=$KSUN_FOLDER"
+          echo "KSUVER=$KSU_VERSION"
+          echo "NEED_HOOKS=false"
+        } >> "$GITHUB_ENV"
+
+        {
+          printf '%s\n' \
+            'CONFIG_KSU=y' \
+            'CONFIG_KSU_KPROBES_HOOK=n' \
+            'CONFIG_MODULES=y' \
+            'CONFIG_KALLSYMS=y' \
+            'CONFIG_KALLSYMS_ALL=y'
+          if [ "${{ inputs.enable_kpm }}" = "true" ]; then
+            printf '%s\n' 'CONFIG_KPM=y'
+          fi
+        } >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+
+        echo "KSUN" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
+        echo "$KSU_VERSION" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
+        echo "✅ KernelSU Next added (version: $KSU_VERSION, commit: ${KSU_COMMIT_SHA:0:8})"
+        echo "::endgroup::"
+
+    - name: Apply Built-in SUSFS Patches
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Apply Built-in SUSFS patches"
+        cd "$KERNEL_PLATFORM_FOLDER"
+
+        cp -af "$SUSFS_FOLDER/kernel_patches/fs/." "$COMMON_KERNEL_FOLDER/fs/"
+        cp -af "$SUSFS_FOLDER/kernel_patches/include/linux/." "$COMMON_KERNEL_FOLDER/include/linux/"
+
+        susfs_version=$(grep '#define SUSFS_VERSION' "$COMMON_KERNEL_FOLDER/include/linux/susfs.h" | awk -F'"' '{print $2}')
+        echo "SUSVER=$susfs_version" >> "$GITHUB_ENV"
+        echo "$susfs_version" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
+        echo "SUSFS Version: $susfs_version"
+
+        version_lte() {
+          [ "$(printf '%s\n' "$2" "$1" | sort -V | head -n1)" = "$1" ]
+        }
+        if version_lte "${susfs_version:1}" "1.5.12"; then
+          echo "NEED_HOOKS=true" >> "$GITHUB_ENV"
+        else
+          echo "NEED_HOOKS=false" >> "$GITHUB_ENV"
+        fi
+
+        # Apply KernelSU-side SUSFS patch for KSUN (FinaSU already includes SUSFS natively)
+        if [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
+          cd "$KSUN_FOLDER"
+          LOCAL_KSUN_FIX_DIR="${GITHUB_WORKSPACE}/action-source/patches/ksun/susfs_${susfs_version}"
+          WK_KSUN_FIX_DIR="$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version"
+
+          apply_ksun_patch() {
+            local pname="$1"
+            local lp="$LOCAL_KSUN_FIX_DIR/$pname"
+            local wp="$WK_KSUN_FIX_DIR/$pname"
+            if [ -f "$lp" ] && patch --dry-run --forward --batch -p1 < "$lp" >/dev/null 2>&1; then
+              echo "  Applying local KSUN override patch: $pname"
+              patch --forward --batch --no-backup-if-mismatch -p1 < "$lp"
+              return 0
+            elif [ -f "$wp" ]; then
+              echo "  Applying WildKernels KSUN fix patch: $pname"
+              patch --forward --batch --no-backup-if-mismatch -p1 < "$wp"
+              return 0
+            elif [ -f "$lp" ]; then
+              echo "  Applying local KSUN patch (fallback): $pname"
+              patch --forward --batch --no-backup-if-mismatch -p1 < "$lp"
+              return 0
+            fi
+            return 1
+          }
+
+          find ./kernel -name "*.rej" -o -name "*.orig" -delete
+          patch -p1 --forward --no-backup-if-mismatch < "$SUSFS_FOLDER/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
+
+          mapfile -t rej_files < <(find ./kernel -name "*.rej" | sort)
+          declare -A fixed_names=()
+          for rej_file in "${rej_files[@]}"; do
+            [ -f "$rej_file" ] || continue
+            base=$(basename "$rej_file" .rej)
+            rm -f "$rej_file"
+            if [ -z "${fixed_names[$base]+x}" ]; then
+              if ! apply_ksun_patch "fix_${base}.patch"; then
+                echo "::error::Missing or failed KSUN fix patch for $rej_file (expected fix_${base}.patch)"
+                exit 1
+              fi
+              fixed_names["$base"]=1
+            fi
+          done
+
+          for extra_p in overwrite_hook_mode.patch ksu_toolkit.patch; do
+            if [ -f "$LOCAL_KSUN_FIX_DIR/$extra_p" ] || [ -f "$WK_KSUN_FIX_DIR/$extra_p" ]; then
+              apply_ksun_patch "$extra_p"
+            fi
+          done
+
+          if find ./kernel -name "*.rej" -print -quit | grep -q .; then
+            echo "::error::Unresolved .rej files remain in KernelSU-Next/kernel"
+            find ./kernel -name "*.rej" -print
+            exit 1
+          fi
+        else
+          echo "ℹ️  Skipping 10_enable_susfs_for_ksu.patch (FinaSU natively integrates SUSFS)"
+        fi
+
+        # Apply kernel-side SUSFS patches
+        cd "$COMMON_KERNEL_FOLDER"
+        COMPAT_PY="${GITHUB_WORKSPACE}/action-source/scripts/kernel_fix_patches/apply_kernel_compat.py"
+        COMPAT_STATE="${RUNNER_TEMP}/susfs-compat-state-${ANDROID_VER}-${KERNEL_VER}.json"
+        KMI="${ANDROID_VER}-${KERNEL_VER}"
+        SUBLEVEL="${TKERNEL_VER##*.}"
+        MAIN_PATCH="$SUSFS_FOLDER/kernel_patches/50_add_susfs_in_${SUSFS_KERNEL_BRANCH}.patch"
+
+        [[ "$SUBLEVEL" =~ ^[0-9]+$ ]] || { echo "::error::Cannot parse SUBLEVEL from $TKERNEL_VER"; exit 1; }
+
+        python3 "$COMPAT_PY" --stage 1 --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" --state "$COMPAT_STATE"
+
+        if [ "$ANDROID_VER" = "android15" ] && [ "$KERNEL_VER" = "6.6" ]; then
+          if ! grep -qxF 'extern void __fold_filemap_fixup_entry(struct vma_iterator *iter, unsigned long *end);' ./include/linux/page_size_compat.h 2>/dev/null; then
+            if patch --dry-run --forward --batch --fuzz=0 -p1 < "$KERNEL_PATCHES_FOLDER/common/backports/fold_fixup_entries.patch" >/dev/null 2>&1; then
+              patch -p1 --forward --batch --fuzz=0 < "$KERNEL_PATCHES_FOLDER/common/backports/fold_fixup_entries.patch"
+            fi
+          fi
+        fi
+
+        find . -name "*.rej" -o -name "*.orig" -delete
+
+        if patch --dry-run --forward --batch -p1 < "$MAIN_PATCH" >/tmp/susfs-dryrun.log 2>&1; then
+          echo "Main SUSFS kernel patch applies cleanly."
+          patch --forward --batch --no-backup-if-mismatch -p1 < "$MAIN_PATCH"
+        else
+          echo "Main SUSFS kernel patch has conflicts; trying companion fix patch..."
+          cat /tmp/susfs-dryrun.log >&2
+          FIX_PATCH="$KERNEL_PATCHES_FOLDER/next/susfs_fix_patches/$susfs_version/fix_50_add_susfs_in_${SUSFS_KERNEL_BRANCH}.patch"
+          [ -f "$FIX_PATCH" ] || { echo "::error::Companion fix patch not found: $FIX_PATCH"; exit 1; }
+          patch --forward --batch --no-backup-if-mismatch -p1 < "$MAIN_PATCH" || true
+          patch --forward --batch --no-backup-if-mismatch -p1 < "$FIX_PATCH"
+          FIXED_FILES=$(grep -E '^\+\+\+ ' "$FIX_PATCH" | awk '{print $2}' | sed -E 's/^[ab]\///')
+          UNRESOLVED=0
+          while IFS= read -r rej_file; do
+            [ -z "$rej_file" ] && continue
+            target_file="${rej_file#./}"
+            target_file="${target_file%.rej}"
+            if echo "$FIXED_FILES" | grep -Fxq "$target_file"; then
+              rm -f "$rej_file"
+            else
+              echo "::error::Unresolved SUSFS reject in $target_file"
+              cat "$rej_file" >&2
+              UNRESOLVED=1
+            fi
+          done < <(find . -name "*.rej")
+          [ "$UNRESOLVED" -eq 0 ] || exit 1
+        fi
+
+        python3 "$COMPAT_PY" --stage 2 --root "$COMMON_KERNEL_FOLDER" --kmi "$KMI" --sublevel "$SUBLEVEL" --soc "$OP_SOC" --state "$COMPAT_STATE"
+
+        # Fix scripts/kallsyms.c undeclared `p` conditionally (only when not already declared)
+        if [ -f "$COMMON_KERNEL_FOLDER/scripts/kallsyms.c" ]; then
+          python3 "${GITHUB_WORKSPACE}/action-source/scripts/patch_kallsyms.py" "$COMMON_KERNEL_FOLDER/scripts/kallsyms.c"
+        fi
+
+        if patch --dry-run --forward --batch -p1 < "$KERNEL_PATCHES_FOLDER/common/hide_adb_jdwp_sockets.patch" >/dev/null 2>&1; then
+          patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/hide_adb_jdwp_sockets.patch"
+        else
+          echo "::warning::hide_adb_jdwp_sockets.patch did not dry-run cleanly; skipping"
+        fi
+
+        # Clean SUSFS Kconfig (only real symbols; log off by default for battery)
+        {
+          printf '%s\n' \
+            'CONFIG_KSU_SUSFS=y' \
+            'CONFIG_KSU_SUSFS_SUS_PATH=y' \
+            'CONFIG_KSU_SUSFS_SUS_MOUNT=y' \
+            'CONFIG_KSU_SUSFS_SUS_KSTAT=y' \
+            'CONFIG_KSU_SUSFS_SUS_MAP=y' \
+            'CONFIG_KSU_SUSFS_SPOOF_UNAME=y' \
+            'CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y' \
+            'CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y' \
+            'CONFIG_KSU_SUSFS_OPEN_REDIRECT=y' \
+            'CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y'
+          if [ "${{ inputs.ksu_type }}" = "KSUN" ]; then
+            printf '%s\n' \
+              'CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y' \
+              'CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y' \
+              'CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y' \
+              'CONFIG_KSU_SUSFS_TRY_UMOUNT=y' \
+              'CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y' \
+              'CONFIG_KSU_SUSFS_SUS_OVERLAYFS=n' \
+              'CONFIG_KSU_SUSFS_SUS_SU=n'
+          fi
+          if [ "${{ inputs.enable_susfs_log }}" = "true" ]; then
+            echo 'CONFIG_KSU_SUSFS_ENABLE_LOG=y'
+          else
+            echo '# CONFIG_KSU_SUSFS_ENABLE_LOG is not set'
+          fi
+        } >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+
+        echo "✅ Built-in SUSFS patches applied ($susfs_version)"
+        echo "::endgroup::"
+
+    - name: Add Baseband Guard (BBG)
+      if: ${{ env.OP_BBG == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Add BBG LSM"
+        cd "$KERNEL_PLATFORM_FOLDER"
+        if ! wget -O- https://github.com/vc-teahouse/Baseband-guard/raw/main/setup.sh | bash -s main; then
+          echo "::warning::BBG setup script failed, continuing anyway"
+        fi
+        printf '%s\n' \
+          'CONFIG_BBG=y' \
+          '# CONFIG_BBG_BLOCK_RECOVERY is not set' \
+          '# CONFIG_BBG_BLOCK_BOOT is not set' \
+          >> common/arch/arm64/configs/gki_defconfig
+        sed -i '/^config LSM$/,/^help$/{ /^[[:space:]]*default/ { /baseband_guard/! s/selinux/selinux,baseband_guard/ } }' common/security/Kconfig
+        echo "✅ BBG LSM added (recovery/boot partition flashing allowed)"
+        echo "::endgroup::"
+
+    - name: Apply KSU Hooks (legacy SUSFS only)
+      shell: bash
+      if: ${{ env.NEED_HOOKS == 'true' }}
+      run: |
+        set -euo pipefail
+        cd "$COMMON_KERNEL_FOLDER"
+        patch -p1 < "$KERNEL_PATCHES_FOLDER/next/scope_min_manual_hooks_v1.4.patch"
+
+    - name: Apply OnePlus HMBird & Module Overlay Patches
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Apply OnePlus HMBird & Module Overlay patches"
+        ensure_unix() {
+          for f in "$@"; do
+            if command -v dos2unix >/dev/null 2>&1; then
+              dos2unix "$f"
+            else
+              sed -i 's/\r$//' "$f"
+            fi
+          done
+        }
+
+        cd "$COMMON_KERNEL_FOLDER"
+        if [ "$OP_HMBIRD" = "true" ] && [ "${{ inputs.enable_gaming_opt }}" = "true" ]; then
+          echo "Patching HMBird / FengChi scheduler..."
+          HMBIRD_MODEL=$(echo "$OP_MODEL" | sed 's/-[0-9]\+\.[0-9]\+\.[0-9]\+$//')
+          case "$OP_MODEL" in
+            OP13-6.6.30|OP13-CPH-6.6.56|OP13S-6.6.89|OP13T-6.6.89|OP13-6.6.89)
+              FENGCHI_DIR="$KERNEL_PATCHES_FOLDER/oneplus/hmbird/deprecated" ;;
+            *)
+              FENGCHI_DIR="$KERNEL_PATCHES_FOLDER/oneplus/hmbird" ;;
+          esac
+          ensure_unix "$FENGCHI_DIR/fengchi_${HMBIRD_MODEL}_${OP_OS_VERSION}.patch"
+          patch -p1 -F 3 < "$FENGCHI_DIR/fengchi_${HMBIRD_MODEL}_${OP_OS_VERSION}.patch"
+          ensure_unix "$KERNEL_PATCHES_FOLDER/oneplus/hmbird/overwriter.patch"
+          patch -p1 -F 3 < "$KERNEL_PATCHES_FOLDER/oneplus/hmbird/overwriter.patch"
+          chmod +x ./drivers/of/overwriter/overwrite_configs/convert_configs.sh
+          ensure_unix "$KERNEL_PATCHES_FOLDER/oneplus/hmbird/hmbird_config.patch"
+          patch -p1 -F 3 < "$KERNEL_PATCHES_FOLDER/oneplus/hmbird/hmbird_config.patch"
+        fi
+
+        echo "Patching module intercept and overlay mechanism..."
+        patch -p1 < "$KERNEL_PATCHES_FOLDER/oneplus/module_overlay/0001-module-Add-module-intercept-and-overlay-mechanism-$ANDROID_VER-$KERNEL_VER.patch"
+        if [ -d "$COMMON_KERNEL_FOLDER/kernel/module/module_overlay/" ]; then
+          chmod +x ./kernel/module/module_overlay/convert_overlay.sh
+        elif [ -d "$COMMON_KERNEL_FOLDER/kernel/module_overlay/" ]; then
+          chmod +x ./kernel/module_overlay/convert_overlay.sh
+        fi
+
+        copied_modules=""
+        SOC="${OP_BRANCH#*/}"
+        declare -A selected_file=()
+        declare -A selected_priority=()
+        suffixes=(
+          "_${OP_MODEL}_${OP_OS_VERSION}_${KERNEL_FULL_VER}.ko"
+          "_${SOC}_${OP_OS_VERSION}_${KERNEL_FULL_VER}.ko"
+          "_${OP_MODEL}_${OP_OS_VERSION}.ko"
+          "_${SOC}_${OP_OS_VERSION}.ko"
+          "_${OP_MODEL}.ko"
+          "_${SOC}.ko"
+          "_${KERNEL_FULL_VER}.ko"
+        )
+        while IFS= read -r -d '' file; do
+          filename="${file##*/}"
+          module_name=""
+          priority=0
+          exact_module_name=$(modinfo -F name "$file" 2>/dev/null || true)
+          for i in "${!suffixes[@]}"; do
+            suffix="${suffixes[$i]}"
+            if [[ "$filename" == *"$suffix" ]]; then
+              extracted_name="${filename%"$suffix"}"
+              extracted_normalized="${extracted_name//-/_}"
+              if [[ "$extracted_normalized" == "$exact_module_name" ]]; then
+                module_name="$extracted_name"
+                priority=$((i + 1))
+              fi
+              break
+            fi
+          done
+          [[ -n "$module_name" ]] || continue
+          if [[ -z "${selected_priority[$module_name]+exists}" ]] || (( priority < selected_priority["$module_name"] )); then
+            selected_file["$module_name"]="$file"
+            selected_priority["$module_name"]="$priority"
+          fi
+        done < <(find "$KERNEL_PATCHES_FOLDER/oneplus/module_overlay/modules/" -type f -name '*.ko' -print0)
+
+        for module_name in "${!selected_file[@]}"; do
+          file="${selected_file[$module_name]}"
+          dest_path=""
+          if [ -d "$COMMON_KERNEL_FOLDER/kernel/module/module_overlay/modules/" ]; then
+            dest_path="$COMMON_KERNEL_FOLDER/kernel/module/module_overlay/modules/${module_name}.ko"
+          elif [ -d "$COMMON_KERNEL_FOLDER/kernel/module_overlay/modules/" ]; then
+            dest_path="$COMMON_KERNEL_FOLDER/kernel/module_overlay/modules/${module_name}.ko"
+          fi
+          if [ -n "$dest_path" ]; then
+            cp -v -- "$file" "$dest_path"
+            copied_modules="${copied_modules:+$copied_modules:}$dest_path"
+          fi
+        done
+        if [ -n "$copied_modules" ]; then
+          ccache --set-config=extra_files_to_hash="$copied_modules" 2>/dev/null || true
+          echo "CCACHE_EXTRAFILES=$copied_modules" >> "$GITHUB_ENV"
+        fi
+        echo "::endgroup::"
+
+    - name: Apply Gaming & Performance Optimizations
+      if: ${{ inputs.enable_gaming_opt == true || inputs.enable_gaming_opt == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Apply Gaming & Performance Optimizations"
+        cd "$COMMON_KERNEL_FOLDER"
+
+        if [ "$OP_OPT" = "true" ]; then
+          for p in \
+            optimized_mem_operations.patch \
+            file_struct_8bytes_align.patch \
+            reduce_cache_pressure.patch \
+            mem_opt_prefetch.patch \
+            optimise_memcmp.patch \
+            minimise_wakeup_time.patch \
+            int_sqrt.patch \
+            reduce_gc_thread_sleep_time.patch \
+            f2fs_reduce_congestion.patch \
+            f2fs_enlarge_min_fsync_blocks.patch \
+            adjust_cpu_scan_order.patch \
+            disable_cache_hot_buddy.patch \
+            use_unlikely_wrap_cpufreq.patch; do
+            if patch --dry-run --forward --batch -p1 < "$KERNEL_PATCHES_FOLDER/common/$p" >/dev/null 2>&1; then
+              patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/$p"
+            else
+              echo "::warning::Gaming patch $p did not dry-run cleanly; skipped"
+            fi
+          done
+
+          cat "$KERNEL_PATCHES_FOLDER/common/clear_page_16bytes_align.patch" \
+            | sed -e 's/SYM_FUNC_START_PI(clear_page)/SYM_FUNC_START_PI(__pi_clear_page)/' \
+            | patch -p1 -F3 --forward || echo "::warning::clear_page_16bytes_align.patch skipped"
+        fi
+
+        # NTSync for Windows game emulators (Winlator / Mobox / Box64)
+        if [ "$OP_NTSYNC" = "true" ]; then
+          NTSYNC_BASE="$KERNEL_PATCHES_FOLDER/common/ntsync/ntsync_base.patch"
+          NTSYNC_COMPAT="$KERNEL_PATCHES_FOLDER/common/ntsync/ntsync_compat_${ANDROID_VER}-${KERNEL_VER}.patch"
+          if [ -f "$NTSYNC_BASE" ] && [ -f "$NTSYNC_COMPAT" ]; then
+            patch -p1 --forward < "$NTSYNC_BASE"
+            patch -p1 --forward < "$NTSYNC_COMPAT"
+            echo "CONFIG_NTSYNC=y" >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+          else
+            echo "::warning::NTSync patch missing for ${ANDROID_VER}-${KERNEL_VER}"
+          fi
+        fi
+
+        # Auto-detect ADIOS I/O scheduler & Re:Kernel in source tree
+        if grep -q '^config MQ_IOSCHED_ADIOS' block/Kconfig.iosched 2>/dev/null; then
+          printf '%s\n' 'CONFIG_MQ_IOSCHED_ADIOS=y' 'CONFIG_MQ_IOSCHED_DEFAULT_ADIOS=y' >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+          echo "✅ ADIOS I/O scheduler enabled"
+        fi
+        if [ -f drivers/rekernel/Kconfig ] && grep -q '^config REKERNEL' drivers/rekernel/Kconfig; then
+          echo "CONFIG_REKERNEL=y" >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+          echo "✅ Re:Kernel enabled"
+        fi
+
+        echo "::endgroup::"
+
+    - name: Apply Battery & Thermal Optimizations
+      if: ${{ inputs.enable_battery_opt == true || inputs.enable_battery_opt == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Apply Battery & Thermal Optimizations"
+        cd "$COMMON_KERNEL_FOLDER"
+
+        if [ "$OP_OPT" = "true" ]; then
+          for p in \
+            add_timeout_wakelocks_globally.patch \
+            avoid_extra_s2idle_wake_attempts.patch \
+            reduce_pci_pme_wakeups.patch \
+            reduce_freeze_timeout.patch \
+            increase_ext4_default_commit_age.patch \
+            add_limitation_scaling_min_freq.patch \
+            re_write_limitation_scaling_min_freq.patch \
+            silence_irq_cpu_logspam.patch \
+            silence_system_logspam.patch; do
+            if patch --dry-run --forward --batch -p1 < "$KERNEL_PATCHES_FOLDER/common/$p" >/dev/null 2>&1; then
+              patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/$p"
+            else
+              echo "::warning::Battery patch $p did not dry-run cleanly; skipped"
+            fi
+          done
+        fi
+
+        if [ "$OP_SDP900MA" = "true" ]; then
+          if patch --dry-run --forward --batch -p1 < "$KERNEL_PATCHES_FOLDER/oneplus/0001-misc-oplus-sdp-900ma.patch" >/dev/null 2>&1; then
+            patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/oneplus/0001-misc-oplus-sdp-900ma.patch"
+          else
+            echo "::warning::SDP 900mA patch did not dry-run cleanly; skipped"
+          fi
+        fi
+
+        # Enable MGLRU (Multi-Gen LRU) for smoother, power-efficient page reclamation
+        printf '%s\n' \
+          'CONFIG_LRU_GEN=y' \
+          'CONFIG_LRU_GEN_ENABLED=y' \
+          >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+
+        echo "✅ Battery & Thermal optimizations applied"
+        echo "::endgroup::"
+
+    - name: Apply SM8750 ZRAM LZ4-ARMv8 & ZSTD Optimizations
+      if: ${{ inputs.enable_zram_lz4_zstd == true || inputs.enable_zram_lz4_zstd == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Apply ZRAM LZ4-ARMv8 & ZSTD"
+        cd "$COMMON_KERNEL_FOLDER"
+        ZRAM_DIR="${GITHUB_WORKSPACE}/action-source/patches/sm8750/zram"
+
+        if [ -f "$ZRAM_DIR/lz4armv8.S" ] && [ -d lib/lz4 ]; then
+          cp -f "$ZRAM_DIR/lz4armv8.S" lib/lz4/lz4armv8.S
+        fi
+
+        for p in 001-lz4.patch 001-lz4-clearMake.patch 002-zstd.patch; do
+          pf="$ZRAM_DIR/$p"
+          [ -f "$pf" ] || continue
+          if patch --dry-run -p1 -N -F 3 < "$pf" >/dev/null 2>&1; then
+            patch -p1 -N -F 3 < "$pf"
+            echo "✅ Applied $p"
+          else
+            echo "::warning::$p did not dry-run cleanly on this source revision; skipped"
+          fi
+        done
+
+        # Keep ZRAM and ZSMALLOC as modules (=m) so custom recovery boots safely!
+        printf '%s\n' \
+          'CONFIG_ZRAM=m' \
+          'CONFIG_ZSMALLOC=m' \
+          'CONFIG_CRYPTO_LZ4=y' \
+          'CONFIG_LZ4_COMPRESS=y' \
+          'CONFIG_LZ4_DECOMPRESS=y' \
+          'CONFIG_CRYPTO_ZSTD=y' \
+          'CONFIG_ZSTD_COMPRESS=y' \
+          'CONFIG_ZSTD_DECOMPRESS=y' \
+          >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        echo "::endgroup::"
+
+    - name: Apply Network & Firewall Optimizations
+      if: ${{ inputs.enable_network_opt == true || inputs.enable_network_opt == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Apply Network & Firewall Optimizations"
+        cd "$COMMON_KERNEL_FOLDER"
+
+        if [ "$OP_BBR" = "true" ]; then
+          printf '%s\n' 'CONFIG_TCP_CONG_ADVANCED=y' 'CONFIG_TCP_CONG_BBR=y' >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        fi
+
+        if [ "$OP_BBR3" = "true" ]; then
+          BBR3_PATCH="$KERNEL_PATCHES_FOLDER/common/bbrv3/0001-net-tcp-backport-BBRv3-to-$ANDROID_VER-$KERNEL_VER.patch"
+          patch -p1 < "$BBR3_PATCH"
+          printf '%s\n' 'CONFIG_TCP_CONG_ADVANCED=y' 'CONFIG_TCP_CONG_BBR3=y' >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+          if [ "${{ inputs.bbr3_as_default }}" = "true" ]; then
+            printf '%s\n' 'CONFIG_DEFAULT_BBR3=y' 'CONFIG_DEFAULT_TCP_CONG="bbr"' >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+          fi
+        elif [ "$OP_BBR" = "false" ] && [ "$OP_OPT" = "true" ]; then
+          patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/force_tcp_nodelay.patch" || true
+        fi
+
+        if [ "$OP_OPT" = "true" ] && [ -f "$KERNEL_PATCHES_FOLDER/common/increase_sk_mem_packets.patch" ]; then
+          patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/increase_sk_mem_packets.patch" || true
+        fi
+
+        # Anti-bufferbloat Queue Disciplines
+        printf '%s\n' \
+          'CONFIG_NET_SCH_FQ=y' \
+          'CONFIG_NET_SCH_FQ_CODEL=y' \
+          'CONFIG_NET_SCH_CAKE=y' \
+          'CONFIG_NET_SCH_PIE=y' \
+          'CONFIG_NET_SCH_FQ_PIE=y' \
+          >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+
+        # WireGuard
+        if [ "${{ inputs.enable_wireguard }}" = "true" ]; then
+          echo "CONFIG_WIREGUARD=y" >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        fi
+
+        # TTL / HL
+        if [ "$OP_TTL" = "true" ]; then
+          printf '%s\n' \
+            'CONFIG_IP_NF_TARGET_TTL=y' \
+            'CONFIG_NETFILTER_XT_TARGET_HL=y' \
+            'CONFIG_NETFILTER_XT_MATCH_HL=y' \
+            'CONFIG_IP6_NF_TARGET_HL=y' \
+            'CONFIG_IP6_NF_MATCH_HL=y' \
+            >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        fi
+
+        # IPSet + NETFILTER_XT_SET + IPv6 NAT
+        if [ "$OP_IP_SET" = "true" ]; then
+          printf '%s\n' \
+            'CONFIG_BPF_STREAM_PARSER=y' \
+            'CONFIG_IP_SET=y' \
+            'CONFIG_IP_SET_MAX=65534' \
+            'CONFIG_IP_SET_BITMAP_IP=y' \
+            'CONFIG_IP_SET_BITMAP_IPMAC=y' \
+            'CONFIG_IP_SET_BITMAP_PORT=y' \
+            'CONFIG_IP_SET_HASH_IP=y' \
+            'CONFIG_IP_SET_HASH_IPMARK=y' \
+            'CONFIG_IP_SET_HASH_IPPORT=y' \
+            'CONFIG_IP_SET_HASH_IPPORTIP=y' \
+            'CONFIG_IP_SET_HASH_IPPORTNET=y' \
+            'CONFIG_IP_SET_HASH_IPMAC=y' \
+            'CONFIG_IP_SET_HASH_MAC=y' \
+            'CONFIG_IP_SET_HASH_NETPORTNET=y' \
+            'CONFIG_IP_SET_HASH_NET=y' \
+            'CONFIG_IP_SET_HASH_NETNET=y' \
+            'CONFIG_IP_SET_HASH_NETPORT=y' \
+            'CONFIG_IP_SET_HASH_NETIFACE=y' \
+            'CONFIG_IP_SET_LIST_SET=y' \
+            'CONFIG_NETFILTER_XT_SET=y' \
+            'CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y' \
+            'CONFIG_NETFILTER_XT_MATCH_COMMENT=y' \
+            'CONFIG_NETFILTER_XT_MATCH_CONNTRACK=y' \
+            'CONFIG_NETFILTER_XT_MATCH_MARK=y' \
+            'CONFIG_NETFILTER_XT_TARGET_MARK=y' \
+            'CONFIG_IP6_NF_IPTABLES=y' \
+            'CONFIG_IP6_NF_NAT=y' \
+            'CONFIG_IP6_NF_TARGET_MASQUERADE=y' \
+            >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+          patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/IPv6_NAT_FIX.patch" || true
+          CFG_PATCH="${GITHUB_WORKSPACE}/action-source/patches/sm8750/config/config.patch"
+          if [ -f "$CFG_PATCH" ] && patch --dry-run -p1 -N -F 3 < "$CFG_PATCH" >/dev/null 2>&1; then
+            patch -p1 -N -F 3 < "$CFG_PATCH"
+          fi
+        fi
+
+        echo "::endgroup::"
+
+    - name: Apply Security, Droidspaces, CVE & Vendor Hook Fixes
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Apply Security, Droidspaces & Stability Fixes"
+        cd "$COMMON_KERNEL_FOLDER"
+
+        if [ "$OP_UNICODE" = "true" ]; then
+          patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/unicode_bypass_fix_6.1+.patch"
+        fi
+
+        if [ "$OP_DS" = "true" ]; then
+          patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/droidspaces/fix_sysvipc_kabi_6_7_8.patch"
+          patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/droidspaces/0001-Return-ghost-task-if-task-is-null-and-is-requested-b.patch"
+          printf '%s\n' \
+            'CONFIG_SYSVIPC=y' \
+            'CONFIG_DEVTMPFS=y' \
+            'CONFIG_DEVTMPFS_MOUNT=y' \
+            'CONFIG_USER_NS=y' \
+            'CONFIG_MACVLAN=y' \
+            >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        fi
+
+        # Tmpfs extended attributes & POSIX ACLs
+        printf '%s\n' 'CONFIG_TMPFS_XATTR=y' 'CONFIG_TMPFS_POSIX_ACL=y' >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+
+        # CVE-2026-43499 rtmutex fix (dry-run guarded)
+        if [ "${{ inputs.enable_cve_fixes }}" = "true" ]; then
+          CVE_PATCH="${GITHUB_WORKSPACE}/action-source/patches/sm8750/security/cve-2026-43499-rtmutex-6.6.patch"
+          if [ -f "$CVE_PATCH" ] && patch --dry-run -p1 -N -F 3 < "$CVE_PATCH" >/dev/null 2>&1; then
+            patch -p1 -N -F 3 < "$CVE_PATCH"
+            echo "✅ CVE-2026-43499 rtmutex patch applied"
+          else
+            echo "::warning::CVE-2026-43499 patch skipped (already applied or context changed)"
+          fi
+        fi
+
+        # Restore missing stock vendor hook android_vh_mm_get_zone_mark
+        if [ "${{ inputs.enable_vendor_hook_fix }}" = "true" ]; then
+          python3 "${GITHUB_WORKSPACE}/action-source/scripts/restore_vendor_hooks.py" "$COMMON_KERNEL_FOLDER"
+        fi
+
+        # Build configs + branding + fake_config.gz
+        printf '%s\n' \
+          'CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y' \
+          'CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE_O3=n' \
+          'CONFIG_OPTIMIZE_INLINING=y' \
+          'CONFIG_FRAME_WARN=0' \
+          'CONFIG_TRACEPOINTS=y' \
+          >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+
+        UNAME_TAG="${{ inputs.custom_uname }}"
+        [ -n "$UNAME_TAG" ] || UNAME_TAG="${OP_UNAME:-OP13-OPT}"
+        echo "CUSTOM_LOCALVERSION=-${ANDROID_VER}-${UNAME_TAG}" >> "$GITHUB_ENV"
+
+        patch -p1 < "$KERNEL_PATCHES_FOLDER/common/fake_config.patch"
+        OPTIONS=()
+        if [ "${{ inputs.enable_network_opt }}" = "true" ]; then
+          if [ "$OP_BBR" = "true" ] || [ "$OP_BBR3" = "true" ]; then
+            OPTIONS+=("CONFIG_TCP_CONG_ADVANCED")
+          fi
+          if [ "$OP_IP_SET" = "true" ]; then
+            OPTIONS+=("CONFIG_IP6_NF_NAT")
+          fi
+        fi
+        echo "CONFIG_FAKE_DISABLE=${OPTIONS[*]}" >> "$GITHUB_ENV"
+        echo "::endgroup::"
+
+    - name: Disable Vendor / Kernel Modules
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$COMMON_KERNEL_FOLDER"
+        RISKY_MODULES=("coresight" "rust_binder" "msm_kgsl" "camera" "oplusboot" "rmnet_wlan" "rmnet_core" "msm_drm" "cnss2" "oplus_chg_v2" "reboot_mode" "rfkill" "bootloader_log")
+        declare -a modules=()
+        IFS=',' read -ra ADDR <<< "${OP_BLACKLIST_MODULES:-}"
+        for mod in "${ADDR[@]}"; do
+          if [ -n "$mod" ] && [ "$mod" != "kernelsu" ]; then
+            modules+=("$mod")
+          fi
+        done
+        if [ "${{ inputs.enable_network_opt }}" = "true" ] && { [ "$OP_BBR" = "true" ] || [ "$OP_BBR3" = "true" ]; }; then
+          [[ " ${modules[*]} " =~ " oplus_network_tuning " ]] || modules+=("oplus_network_tuning")
+          [[ " ${modules[*]} " =~ " oplus_networks_tuning " ]] || modules+=("oplus_networks_tuning")
+        fi
+
+        declare -a validated_modules=()
+        for mod in "${modules[@]}"; do
+          is_risky=false
+          for risky in "${RISKY_MODULES[@]}"; do
+            if [ "$mod" = "$risky" ]; then
+              is_risky=true
+              break
+            fi
+          done
+          [ "$is_risky" = false ] && validated_modules+=("$mod")
+        done
+
+        if [ ${#validated_modules[@]} -gt 0 ]; then
+          RAW_JOINED=$(IFS=,; echo "${validated_modules[*]}")
+          RESULT_LIST="\"${RAW_JOINED}\""
+        else
+          RESULT_LIST='""'
+        fi
+
+        echo "CONFIG_DEBLOAT_VENDOR_MODULES=${RESULT_LIST}" >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        patch -p1 < "$KERNEL_PATCHES_FOLDER/common/vendor_modules/0001-Support-conditional-vendor-modules-blacklisting-6.1-and-above.patch"
+
+    - name: Save Build Metadata
+      id: save_metadata
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "kernel_version=${{ env.KERNEL_FULL_VER }}" >> "$GITHUB_OUTPUT"
+        echo "ksu_version=${KSUVER:-unknown}" >> "$GITHUB_OUTPUT"
+        echo "ksu_type=${{ inputs.ksu_type }}" >> "$GITHUB_OUTPUT"
+        echo "susfs_version=${SUSVER:-unknown}" >> "$GITHUB_OUTPUT"
+        echo "build_timestamp=${EFFECTIVE_BUILD_TIMESTAMP:-unknown}" >> "$GITHUB_OUTPUT"
+
+    - name: Build Kernel & Audit Final Config
+      id: build_kernel_step
+      shell: bash
+      env:
+        PYTHONWARNINGS: "ignore:invalid escape sequence"
+      run: |
+        set -euo pipefail
+        echo "::group::Build kernel with ccache optimization"
+        cd "$COMMON_KERNEL_FOLDER"
+        : > "$COMMON_KERNEL_FOLDER/.scmversion"
+
+        COMMIT_TIMESTAMP=$(git log -1 --format=%ct 2>/dev/null || echo "$(date +%s)")
+        WORKSPACE="${GITHUB_WORKSPACE}"
+        MAP="-fdebug-prefix-map=${WORKSPACE}=."
+        MPMAP="-fmacro-prefix-map=${WORKSPACE}=."
+        FPMAP="-ffile-prefix-map=${WORKSPACE}=."
+
+        function add_kcflag() {
+          if printf 'int g(int a){return a+1;} int f(int a){return g(a)*2;}\n' \
+            | clang --target=aarch64-linux-gnu -O2 "$@" -x c - -c -o /dev/null 2>/dev/null; then
+            KCFLAGS="${KCFLAGS:+$KCFLAGS }$*"
+          else
+            echo "::warning::clang rejected flag(s), skipping: $*"
+          fi
+        }
+
+        if [[ "${{ inputs.mlgo }}" = "true" ]]; then
+          add_kcflag -mllvm -regalloc-enable-advisor=release
+        fi
+
+        export KCFLAGS="${KCFLAGS:-} $MAP $MPMAP $FPMAP -no-canonical-prefixes -fdiagnostics-color=never -Qunused-arguments -Wno-unused-command-line-argument -D__ANDROID_COMMON_KERNEL__"
+        export KCPPFLAGS="${KCPPFLAGS:-} $MAP $MPMAP $FPMAP"
+        export LLVM=1 LLVM_IAS=1
+        export ARCH=arm64 SUBARCH=arm64
+        export CROSS_COMPILE=aarch64-linux-gnu-
+        export PAHOLE="$KERNEL_PLATFORM_FOLDER/prebuilts/kernel-build-tools/linux-x86/bin/pahole"
+        export LD=ld.lld HOSTLD=ld.lld AR=llvm-ar NM=llvm-nm
+        export OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip
+
+        set +u
+        source "$KERNEL_PLATFORM_FOLDER/build/kernel/_setup_env.sh" 2>/dev/null || true
+        set -u
+
+        echo '#!/bin/bash' > "$COMMON_KERNEL_FOLDER/ld-wrapper"
+        echo 'ld.lld "$@" --thinlto-jobs=$(nproc --all)' >> "$COMMON_KERNEL_FOLDER/ld-wrapper"
+        chmod +x "$COMMON_KERNEL_FOLDER/ld-wrapper"
+
+        KERNEL_BUILD_DATE=$(date -u)
+        export SOURCE_DATE_EPOCH=$COMMIT_TIMESTAMP
+        if [ -n "${{ inputs.build_timestamp }}" ]; then
+          export KBUILD_BUILD_TIMESTAMP="${{ inputs.build_timestamp }}"
+        else
+          export KBUILD_BUILD_TIMESTAMP="$KERNEL_BUILD_DATE"
+        fi
+        echo "EFFECTIVE_BUILD_TIMESTAMP=$KBUILD_BUILD_TIMESTAMP" >> "$GITHUB_ENV"
+        export KBUILD_BUILD_USER="${BUILD_USER:-OnePlus}"
+        export KBUILD_BUILD_HOST="${BUILD_HOST:-op13-builder}"
+        export KBUILD_BUILD_VERSION=1
+
+        export CC="ccache clang"
+        export CXX="ccache clang++"
+        export HOSTCC="ccache clang"
+        export HOSTCXX="ccache clang++"
+
+        OUT=out
+        mkdir -p "$OUT"
+        make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" gki_defconfig
+
+        LOCAL_LOCALVERSION="${CUSTOM_LOCALVERSION:--android15-OP13-OPT}"
+        scripts/config --file "$OUT/.config" --set-str LOCALVERSION "${LOCAL_LOCALVERSION}"
+        scripts/config --file "$OUT/.config" -d LOCALVERSION_AUTO || true
+        sed -i 's/scm_version="$(scm_version --short)"/scm_version=""/' scripts/setlocalversion
+
+        if [ "${{ inputs.optimize_level }}" = "O3" ]; then
+          scripts/config --file "$OUT/.config" -d CC_OPTIMIZE_FOR_PERFORMANCE -e CC_OPTIMIZE_FOR_PERFORMANCE_O3
+          KCFLAGS_EXTRA="-O3"
+        else
+          scripts/config --file "$OUT/.config" -e CC_OPTIMIZE_FOR_PERFORMANCE -d CC_OPTIMIZE_FOR_PERFORMANCE_O3
+          KCFLAGS_EXTRA="-O2"
+        fi
+        KCFLAGS_EXTRA="-mcpu=oryon-1 ${KCFLAGS_EXTRA}"
+
+        scripts/config --file "$OUT/.config" -e LTO_CLANG -d LTO_CLANG_NONE -d LTO_CLANG_THIN -d LTO_CLANG_FULL
+        case "${{ env.OP_LTO }}" in
+          none) scripts/config --file "$OUT/.config" -e LTO_CLANG_NONE ;;
+          thin) scripts/config --file "$OUT/.config" -e LTO_CLANG_THIN ;;
+          full) scripts/config --file "$OUT/.config" -e LTO_CLANG_FULL ;;
+          *) echo "::error::Unsupported LTO: ${{ env.OP_LTO }}"; exit 1 ;;
+        esac
+
+        # Ensure BBG recovery/boot write protection stays off and ZRAM stays modular
+        if grep -q '^CONFIG_BBG=y' "$OUT/.config"; then
+          scripts/config --file "$OUT/.config" -d BBG_BLOCK_RECOVERY -d BBG_BLOCK_BOOT
+        fi
+        scripts/config --file "$OUT/.config" -m ZRAM -m ZSMALLOC -e CRYPTO_LZ4 -e LZ4_COMPRESS -e LZ4_DECOMPRESS
+
+        make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
+
+        # Post-olddefconfig automated audit
+        AUDIT_ARGS=(--config "$OUT/.config" --ksu-type "${{ inputs.ksu_type }}")
+        [ "${{ inputs.enable_susfs_log }}" = "true" ] && AUDIT_ARGS+=(--susfs-log)
+        [ "${{ inputs.enable_zram_lz4_zstd }}" = "true" ] && AUDIT_ARGS+=(--zram-lz4-zstd)
+        if [ "${{ inputs.enable_gaming_opt }}" = "true" ] && [ "$OP_NTSYNC" = "true" ]; then
+          AUDIT_ARGS+=(--ntsync)
+        fi
+        [ "${{ inputs.enable_battery_opt }}" = "true" ] && AUDIT_ARGS+=(--mglru)
+        if [ "${{ inputs.enable_network_opt }}" = "true" ]; then
+          [ "$OP_BBR3" = "true" ] && AUDIT_ARGS+=(--bbr3)
+          [ "${{ inputs.bbr3_as_default }}" = "true" ] && AUDIT_ARGS+=(--bbr3-default)
+          [ "${{ inputs.enable_wireguard }}" = "true" ] && AUDIT_ARGS+=(--wireguard)
+          [ "$OP_IP_SET" = "true" ] && AUDIT_ARGS+=(--ip-set)
+        fi
+        [ "${{ inputs.enable_kpm }}" = "true" ] && AUDIT_ARGS+=(--kpm)
+        python3 "${GITHUB_WORKSPACE}/action-source/scripts/audit_defconfig.py" "${AUDIT_ARGS[@]}"
+
+        KCFLAGS="$KCFLAGS -Wno-error -pipe ${KCFLAGS_EXTRA}"
+        KCPPFLAGS="$KCPPFLAGS -DCONFIG_OPTIMIZE_INLINING"
+
+        if [ ! -d "$CCACHE_DIR" ] || [ -z "$(find "$CCACHE_DIR" -maxdepth 2 -type f -print -quit 2>/dev/null)" ]; then
+          make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" -C "$COMMON_KERNEL_FOLDER" O="$OUT" headers_install prepare 2>&1 | head -n 20 || true
+        fi
+
+        BUILD_START=$(date +%s)
+        if [ "${{ inputs.debug }}" = "true" ]; then
+          make V=1 LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" -j"$(nproc --all)" O="$OUT" KCFLAGS="$KCFLAGS" KCPPFLAGS="$KCPPFLAGS" CONFIG_FAKE_DISABLE="${CONFIG_FAKE_DISABLE:-}" Image modules 2>&1 | tee build.log
+          make V=1 LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" -j"$(nproc --all)" O="$COMMON_KERNEL_FOLDER/out" KCFLAGS="$KCFLAGS" KCPPFLAGS="$KCPPFLAGS" CONFIG_FAKE_DISABLE="${CONFIG_FAKE_DISABLE:-}" INSTALL_MOD_PATH="$COMMON_KERNEL_FOLDER/out/install" modules_install 2>&1 | tee install.log
+          cp build.log install.log "$COMMON_KERNEL_FOLDER/out/vmlinux" "$COMMON_KERNEL_FOLDER/out/Module.symvers" "$COMMON_KERNEL_FOLDER/out/System.map" "$DEBUG_ARTIFACTS_FOLDER/" || true
+          cp "$OUT/.config" "$DEBUG_ARTIFACTS_FOLDER/final.config" || true
+        else
+          make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" -j"$(nproc --all)" O="$OUT" KCFLAGS="$KCFLAGS" KCPPFLAGS="$KCPPFLAGS" CONFIG_FAKE_DISABLE="${CONFIG_FAKE_DISABLE:-}" Image 2>&1 | tee build.log
+        fi
+        BUILD_END=$(date +%s)
+        BUILD_TIME=$((BUILD_END - BUILD_START))
+        echo "BUILD_TIME=$BUILD_TIME" >> "$GITHUB_ENV"
+
+        IMG="$OUT/arch/arm64/boot/Image"
+        if [ ! -f "$IMG" ]; then
+          echo "::error::Kernel Image missing"
+          tail -n 100 build.log || true
+          exit 1
+        fi
+        ccache -s
+        echo "::endgroup::"
+
+    - name: ccache Post-Build Statistics
+      id: ccache_stats
+      if: ${{ success() && (inputs.clean == false || inputs.clean == 'false') }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        export CCACHE_DIR="${{ env.CCACHE_DIR }}"
+        STATS=$(ccache -s 2>/dev/null || true)
+        HIT_RATE=$(echo "$STATS" | grep -iE 'Hits:|Cache hit' | head -n1 | grep -oE '[0-9]+(\.[0-9]+)?%' | head -n1 || echo "0%")
+        DIRECT_RATE=$(echo "$STATS" | grep -iE 'Direct:' | head -n1 | grep -oE '[0-9]+(\.[0-9]+)?%' | head -n1 || echo "0%")
+        echo "hit_rate=${HIT_RATE:-0%}" >> "$GITHUB_OUTPUT"
+        echo "direct_rate=${DIRECT_RATE:-0%}" >> "$GITHUB_OUTPUT"
+
+    - name: Collect Build Stats / Validate Image
+      id: collect_stats
+      shell: bash
+      run: |
+        set -euo pipefail
+        IMG="$COMMON_KERNEL_FOLDER/out/arch/arm64/boot/Image"
+        [ -f "$IMG" ] || { echo "::error::Kernel Image not found at $IMG"; exit 1; }
+        file "$IMG" | grep -qi 'ARM64' || { echo "::error::Image is not ARM64"; exit 1; }
+        IMG_SIZE=$(stat -c %s "$IMG")
+        [ "$IMG_SIZE" -ge 6102400 ] || { echo "::error::Image too small ($IMG_SIZE bytes)"; exit 1; }
+        IMG_SHA256=$(sha256sum "$IMG" | awk '{print $1}')
+        WARNINGS_COUNT="$(grep -ciE '\bwarning:' "$COMMON_KERNEL_FOLDER/build.log" 2>/dev/null || true)"
+        [ -n "$WARNINGS_COUNT" ] || WARNINGS_COUNT="0"
+        KERNEL_UNAME=$(strings "$IMG" | grep -E 'Linux version.*#' | tail -n1 || true)
+        echo "KERNEL_UNAME=$KERNEL_UNAME" >> "$GITHUB_ENV"
+        printf 'warnings_count=%s\nimage_sha256=%s\nbuild_time=%s\n' "$WARNINGS_COUNT" "$IMG_SHA256" "${BUILD_TIME:-0}" >> "$GITHUB_OUTPUT"
+
+    - name: Create Kernel ZIP
+      id: create_zip
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Create kernel ZIP package"
+        IMAGE_PATH="$COMMON_KERNEL_FOLDER/out/arch/arm64/boot/Image"
+        cp "$IMAGE_PATH" "$AK3_FOLDER/Image"
+        mv "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt" "$AK3_FOLDER/"
+        cd "$AK3_FOLDER"
+        sed -i 's/do.check_boot_version=.*/do.check_boot_version=1/' anykernel.sh
+
+        ZIP_MODEL=$(echo "$OP_MODEL" | sed 's/-[0-9]\+\.[0-9]\+\.[0-9]\+$//')
+        ZIP_NAME="AK3_${ZIP_MODEL}_${OP_OS_VERSION}_${KERNEL_FULL_VER}_${{ inputs.ksu_type }}_${KSUVER:-unknown}_SuSFS_${SUSVER:-unknown}.zip"
+        mkdir -p "$ARTIFACTS_FOLDER"
+        zip -r9 "$ZIP_NAME" ./* -x "*.git*" -x "$ZIP_NAME" -x "README.md"
+        mv "$ZIP_NAME" "$ARTIFACTS_FOLDER/"
+        find "$ARTIFACTS_FOLDER" -maxdepth 1 -type f ! -name "$ZIP_NAME" -delete
+
+        ZIP_SHA256=$(sha256sum "$ARTIFACTS_FOLDER/$ZIP_NAME" | awk '{print $1}')
+        echo "zip_sha256=$ZIP_SHA256" >> "$GITHUB_OUTPUT"
+        echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
+        echo "ZIP_NAME=$ZIP_NAME" >> "$GITHUB_ENV"
+        echo "✅ Created $ZIP_NAME ($ZIP_SHA256)"
+        echo "::endgroup::"
+
+    - name: Final Build Summary
+      shell: bash
+      run: |
+        set -euo pipefail
+        {
+          echo "## Build Summary (${{ env.OP_MODEL }} ${OP_OS_VERSION})"
+          echo "| Field | Value |"
+          echo "|---|---|"
+          echo "| **Kernel** | \`${{ env.KERNEL_FULL_VER }}\` |"
+          echo "| **Root** | \`${{ inputs.ksu_type }}\` (\`${KSUVER:-unknown}\`) |"
+          echo "| **SUSFS** | \`${SUSVER:-unknown}\` (Built-in) |"
+          echo "| **ZIP** | \`${{ steps.create_zip.outputs.zip_name }}\` |"
+          echo "| **ZIP SHA256** | \`${{ steps.create_zip.outputs.zip_sha256 }}\` |"
+          echo "| **Warnings** | \`${{ steps.collect_stats.outputs.warnings_count }}\` |"
+          echo "| **Build Time** | \`${{ steps.collect_stats.outputs.build_time }}s\` |"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Upload patch rejects on failure
+      if: ${{ failure() }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: "rejects_${{ env.OP_MODEL }}_${{ env.OP_OS_VERSION }}"
+        path: |
+          ${{ env.COMMON_KERNEL_FOLDER }}/**/*.rej
+          ${{ env.KSUN_FOLDER }}/**/*.rej
+        if-no-files-found: ignore
+        retention-days: 7
+
+    - name: Upload Debug Artifacts
+      if: ${{ always() && !cancelled() && inputs.debug == 'true' }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ env.DEBUG_ZIP_NAME }}
+        path: ${{ env.DEBUG_ARTIFACTS_FOLDER }}
+        compression-level: 9
+        retention-days: 30
+
+    - name: Upload Artifacts
+      if: success() && steps.create_zip.conclusion == 'success'
+      uses: actions/upload-artifact@v7
+      with:
+        name: ${{ env.ZIP_NAME }}
+        path: ${{ env.ARTIFACTS_FOLDER }}/${{ env.ZIP_NAME }}
+        archive: false
+        compression-level: 0
+        retention-days: 90
+
+    - name: Checkout Code for ccache save
+      uses: actions/checkout@v6
+      if: always() && steps.build_kernel_step.conclusion == 'success'
+      with:
+        path: main-source
+        fetch-depth: 1
+
+    - name: Save ccache cache
+      if: always() && steps.build_kernel_step.conclusion == 'success'
+      uses: ./action-source/.github/actions/cache/save
+      with:
+        cache_path: ${{ env.CCACHE_DIR }}
+        cache_key: ${{ inputs.ksu_type }}-v3-${{ env.OP_MODEL }}-${{ env.OP_OS_VERSION }}-${{ env.KERNEL_FULL_VER }}-${{ env.CLANG_VERSION_SHORT }}
+        cache_bucket: "ccache-cache"
+        debug: ${{ inputs.debug }}
+        github_token: ${{ inputs.github_token }}
+        working_dir: "./main-source"
+        compression_level: 6

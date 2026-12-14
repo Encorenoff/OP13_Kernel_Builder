@@ -1,0 +1,135 @@
+name: Cache Warmer (OP13 / 13T / 13s)
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: cache-warmer-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+    inputs:
+      ksu_type:
+        description: 'Root variant to warm ccache for'
+        required: true
+        type: choice
+        options:
+          - FINASU
+          - KSUN
+        default: FINASU
+
+jobs:
+  generate-matrix:
+    name: Generate Warmup Matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+      susfs_hash_android15_6_6: ${{ steps.set-matrix.outputs.susfs_hash_android15_6_6 }}
+      ksu_hash: ${{ steps.set-matrix.outputs.ksu_hash }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+        with:
+          sparse-checkout: |
+            configs/
+          sparse-checkout-cone-mode: false
+
+      - name: Generate Matrix & Resolve Auto-SUSFS
+        id: set-matrix
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          susfs_sha=""
+          for attempt in 1 2 3 4; do
+            susfs_sha=$(git ls-remote "https://gitlab.com/simonpunk/susfs4ksu.git" "refs/heads/gki-android15-6.6" 2>/dev/null | awk '{print $1}' | head -n1 || true)
+            [ -n "$susfs_sha" ] && break
+            sleep 5
+          done
+          [ -n "$susfs_sha" ] || { echo "::error::Failed to resolve SUSFS gki-android15-6.6"; exit 1; }
+          echo "susfs_hash_android15_6_6=$susfs_sha" >> "$GITHUB_OUTPUT"
+
+          ksu_type="${{ inputs.ksu_type || 'FINASU' }}"
+          if [ "$ksu_type" = "KSUN" ]; then
+            ksu_hash=$(gh api repos/KernelSU-Next/KernelSU-Next/commits/dev --jq '.sha')
+          else
+            tag=$(gh api repos/LyraVoid/FinaSU/releases/latest --jq '.tag_name' 2>/dev/null || echo "master")
+            ksu_hash=$(git ls-remote "https://github.com/LyraVoid/FinaSU.git" "refs/tags/${tag}" "refs/heads/${tag}" | awk '{print $1}' | head -n1 || echo "master")
+          fi
+          echo "ksu_hash=$ksu_hash" >> "$GITHUB_OUTPUT"
+
+          echo "[" > matrix.json
+          mapfile -t all_json_files < <(find configs/ -name "*.json" | sort)
+          for i in "${!all_json_files[@]}"; do
+            jq -c '.' "${all_json_files[$i]}" >> matrix.json
+            [ $((i+1)) -lt ${#all_json_files[@]} ] && echo "," >> matrix.json
+          done
+          echo "]" >> matrix.json
+          echo "matrix=$(jq -c '{include: .}' matrix.json)" >> "$GITHUB_OUTPUT"
+
+  prepare_ccache:
+    name: Prepare ccache binary
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download custom ccache once
+        run: |
+          set -uo pipefail
+          url="https://github.com/cctv18/ccache-ECS/releases/download/ccache-ECS-v1.0/linux-x86_64-glibc-binary.zip"
+          for attempt in 1 2 3 4 5; do
+            if curl -LfsS --connect-timeout 30 --max-time 120 "$url" -o /tmp/ccache.zip && unzip -o /tmp/ccache.zip -d /tmp; then
+              mv /tmp/ccache ./ccache
+              break
+            fi
+            sleep $((attempt * 5))
+          done
+      - name: Upload ccache artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ccache-binary
+          path: ccache
+          retention-days: 1
+          if-no-files-found: ignore
+
+  warm-cache:
+    name: Warm ${{ matrix.model }} (${{ matrix.os_version }})
+    needs: [generate-matrix, prepare_ccache]
+    runs-on: ubuntu-24.04
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      LDCACHE_DIR: ${{ github.workspace }}/.ld_cache
+      CCACHE_LOGFILE: ${{ github.workspace }}/ccache.log
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.generate-matrix.outputs.matrix) }}
+    timeout-minutes: 180
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6
+      - name: Get prebuilt ccache
+        uses: actions/download-artifact@v8
+        with:
+          name: ccache-binary
+          path: ccache-dl
+        continue-on-error: true
+      - name: Set up ccache
+        run: |
+          if [ -f ccache-dl/ccache ]; then
+            sudo cp ccache-dl/ccache /usr/local/bin/ccache
+            sudo chmod +x /usr/local/bin/ccache
+          elif ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get -o Acquire::Retries=5 update -qq
+            sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --no-install-recommends ccache
+          fi
+      - name: Warm Build Cache
+        uses: ./.github/actions/build-kernel
+        with:
+          op_config_json: ${{ toJSON(matrix) }}
+          ksu_type: ${{ inputs.ksu_type || 'FINASU' }}
+          ksu_branch_or_hash: ${{ needs.generate-matrix.outputs.ksu_hash }}
+          susfs_commit_hash_or_branch: ${{ needs.generate-matrix.outputs.susfs_hash_android15_6_6 }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}

@@ -1,0 +1,14 @@
+[ASCII_BANNER_START]
+==================================================
+   OP13 / 13T / 13s - SM8750 KERNEL BUILDER
+   Built-in FinaSU / KSUN + Auto-SUSFS (No LKM)
+==================================================
+[ASCII_BANNER_END]
+
+[UI_PRINT_START]
+ui_print " "
+ui_print "  [*] Gaming: HMBird + NTSync + ZRAM LZ4/ZSTD"
+ui_print "  [*] Battery: Wakelock Cap + MGLRU + Log Silence"
+ui_print "  [*] Network: BBRv3 + CAKE/FQ_CODEL + WireGuard"
+ui_print " "
+[UI_PRINT_END]
