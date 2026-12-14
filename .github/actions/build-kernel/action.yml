@@ -324,8 +324,9 @@ runs:
         BANNER_FILE="${GITHUB_WORKSPACE}/action-source/.github/workflows/custom_banner.txt"
         INJECT_PY="${GITHUB_WORKSPACE}/action-source/.github/actions/build-kernel/inject_banner.py"
         if [ -f "$BANNER_FILE" ] && [ -f "$INJECT_PY" ]; then
-          python3 "$INJECT_PY" "$BANNER_FILE" "$AK3_FOLDER" || echo "::warning::Banner injection skipped"
+          python3 "$INJECT_PY" "$BANNER_FILE" "$AK3_FOLDER"
         fi
+        sh -n "$AK3_FOLDER/anykernel.sh"
         echo "::endgroup::"
 
     - name: Set Kernel build-tools to Path
@@ -1623,6 +1624,7 @@ runs:
         mv "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt" "$AK3_FOLDER/"
         cd "$AK3_FOLDER"
         sed -i 's/do.check_boot_version=.*/do.check_boot_version=1/' anykernel.sh
+        sh -n anykernel.sh
 
         ZIP_MODEL=$(echo "$OP_MODEL" | sed 's/-[0-9]\+\.[0-9]\+\.[0-9]\+$//')
         ZIP_NAME="AK3_${ZIP_MODEL}_${OP_OS_VERSION}_${KERNEL_FULL_VER}_${{ inputs.ksu_type }}_${KSUVER:-unknown}_SuSFS_${SUSVER:-unknown}.zip"
