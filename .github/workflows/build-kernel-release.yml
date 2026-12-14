@@ -632,7 +632,7 @@ jobs:
           gh release create "$TAG" --title "$TITLE" --notes-file release_notes.md ./downloaded-artifacts/*.zip ./downloaded-artifacts/*.apk
 
       - name: Notify Telegram (if configured)
-        if: ${{ success() && secrets.TELEGRAM_BOT_TOKEN != '' && secrets.TELEGRAM_CHAT_ID != '' }}
+        if: ${{ success() }}
         continue-on-error: true
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -640,4 +640,8 @@ jobs:
           RELEASE_TAG: ${{ steps.generate_tag.outputs.tag_name }}
           RELEASE_URL: https://github.com/${{ github.repository }}/releases/tag/${{ steps.generate_tag.outputs.tag_name }}
         run: |
-          python3 scripts/notify_telegram.py || true
+          if [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
+            python3 scripts/notify_telegram.py || true
+          else
+            echo "Telegram secrets not configured; skipping notification."
+          fi
