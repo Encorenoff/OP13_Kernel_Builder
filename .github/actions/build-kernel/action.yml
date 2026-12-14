@@ -790,6 +790,7 @@ runs:
 
         cp -af "$SUSFS_FOLDER/kernel_patches/fs/." "$COMMON_KERNEL_FOLDER/fs/"
         cp -af "$SUSFS_FOLDER/kernel_patches/include/linux/." "$COMMON_KERNEL_FOLDER/include/linux/"
+        python3 "${GITHUB_WORKSPACE}/action-source/scripts/patch_susfs_log_macros.py" "$COMMON_KERNEL_FOLDER/fs/susfs.c"
 
         susfs_version=$(grep '#define SUSFS_VERSION' "$COMMON_KERNEL_FOLDER/include/linux/susfs.h" | awk -F'"' '{print $2}')
         echo "SUSVER=$susfs_version" >> "$GITHUB_ENV"
