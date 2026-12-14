@@ -1,15 +1,6 @@
 diff --git a/kernel/manager/pkg_observer.c b/kernel/manager/pkg_observer.c
 --- a/kernel/manager/pkg_observer.c
 +++ b/kernel/manager/pkg_observer.c
-@@ -22,7 +22,7 @@
- 	struct fsnotify_mark *mark;
- };
- 
--static struct fsnotify_group *g;
-+static struct fsnotify_group *ksu_fsnotify_group;
- 
- static void ksu_track_throne_tw_func(struct callback_head *cb)
- {
 @@ -103,7 +103,7 @@
  	if (!m)
  		return -ENOMEM;
